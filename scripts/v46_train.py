@@ -172,13 +172,14 @@ def _run_epoch(
     use_amp: bool,
     amp_dtype: torch.dtype,
     grad_clip: float,
+    log_every: int = 0,
 ) -> Dict[str, float]:
     model.train()
     acc: Dict[str, float] = {}
     steps = len(train_loader)
     n_extra_draws = 0
     n_total_draws = 0
-    for x, y, _, sw, src_id in train_loader:
+    for step, (x, y, _, sw, src_id) in enumerate(train_loader, start=1):
         x = x.to(device, non_blocking=True)
         y = y.to(device, non_blocking=True)
         sw_t = torch.as_tensor(sw, dtype=torch.float32, device=device)
@@ -195,6 +196,13 @@ def _run_epoch(
         scheduler.step()
         for k, v in m.items():
             acc[k] = acc.get(k, 0.0) + float(v)
+        if log_every > 0 and (step % log_every == 0 or step == steps):
+            loss_value = float(loss.detach())
+            print(
+                f"    [step {step:04d}/{steps:04d}] loss={loss_value:.4f} "
+                f"sdf={float(m.get('sdf_l1', 0.0)):.4f} soft_iou={float(m.get('soft_iou', 0.0)):.4f}",
+                flush=True,
+            )
 
     avg = {k: round(v / max(steps, 1), 5) for k, v in acc.items()}
     avg["extra_draw_share"] = round(n_extra_draws / max(n_total_draws, 1), 4)
@@ -278,6 +286,8 @@ def train(args: argparse.Namespace) -> None:
     )
 
     criterion = GlobalGlyphLossV46(
+        gap_boost=args.gap_boost,
+        border_weight=args.border_weight,
         fog_weight=args.fog_weight,
         uncert_weight=args.uncert_weight,
     ).to(device)
@@ -312,7 +322,7 @@ def train(args: argparse.Namespace) -> None:
             t0 = time.time()
             avg_m = _run_epoch(
                 model, train_loader, criterion, opt1, sched1, trainable_s1,
-                device, use_amp, amp_dtype, args.grad_clip,
+                device, use_amp, amp_dtype, args.grad_clip, log_every=args.log_every,
             )
             val_m = evaluate_holdout_v46(model, val_loader, ids_map, device, use_amp, amp_dtype)
             avg_m.update(val_m)
@@ -356,7 +366,7 @@ def train(args: argparse.Namespace) -> None:
         t0 = time.time()
         avg_m = _run_epoch(
             model, train_loader, criterion, opt2, sched2, all_params,
-            device, use_amp, amp_dtype, args.grad_clip,
+            device, use_amp, amp_dtype, args.grad_clip, log_every=args.log_every,
         )
         val_m = evaluate_holdout_v46(model, val_loader, ids_map, device, use_amp, amp_dtype)
         avg_m.update(val_m)
@@ -373,7 +383,8 @@ def train(args: argparse.Namespace) -> None:
         )
         print(
             f"  [S2 Ep {ep:02d}/{args.stage2_epochs:02d}] ({avg_m['sec']:.1f}s) lr={avg_m['lr']:.2e} | "
-            f"sdf={avg_m['sdf_l1']:.4f} fog={avg_m['fog_loss']:.4f} unc={avg_m['uncert_nll']:.4f} | "
+            f"sdf={avg_m['sdf_l1']:.4f} bdr={avg_m.get('border_l1', 0.0):.4f} gap={avg_m.get('gap_bridge', 0.0):.4f} "
+            f"fog={avg_m['fog_loss']:.4f} unc={avg_m['uncert_nll']:.4f} | "
             f"val_l1={avg_m['val_sdf_l1']:.4f} val_iou={avg_m['val_iou']:.4f} val_fog={avg_m['val_fog']:.3f}{extra_str}",
             flush=True,
         )
@@ -446,6 +457,8 @@ def main() -> None:
     parser.add_argument("--max_shift_px", type=float, default=14.0)
     parser.add_argument("--use_radical_mask", action="store_true", help="Enable 5th spatial radical-mask input channel")
     parser.add_argument("--no_local_attn_32", action="store_true", help="Disable 32x32 local window attention block")
+    parser.add_argument("--gap_boost", type=float, default=4.5, help="Narrow inter-stroke gap preservation weight")
+    parser.add_argument("--border_weight", type=float, default=1.5, help="Outer 4px border background anchor weight")
     parser.add_argument("--fog_weight", type=float, default=0.45)
     parser.add_argument("--uncert_weight", type=float, default=0.08)
 
@@ -459,6 +472,8 @@ def main() -> None:
     parser.add_argument("--warmup_epochs", type=int, default=2)
     parser.add_argument("--weight_decay", type=float, default=0.01)
     parser.add_argument("--grad_clip", type=float, default=1.0)
+    parser.add_argument("--log_every", type=int, default=0,
+                        help="每 N 个 step 打印一次训练进度（0=只按 epoch 打印）")
     parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument("--save_every", type=int, default=5)
     parser.add_argument("--resume", type=Path, default=None, help="Resume v4.6 checkpoint")

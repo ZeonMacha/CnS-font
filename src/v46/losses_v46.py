@@ -60,6 +60,8 @@ class GlobalGlyphLossV46(nn.Module):
         self,
         boundary_weight: float = 8.0,
         thin_ink_boost: float = 2.5,
+        gap_boost: float = 4.5,
+        border_weight: float = 1.5,
         grad_weight: float = 2.0,
         stem_norm_weight: float = 1.6,
         cldice_weight: float = 0.85,
@@ -76,6 +78,8 @@ class GlobalGlyphLossV46(nn.Module):
         super().__init__()
         self.boundary_weight = boundary_weight
         self.thin_ink_boost = thin_ink_boost
+        self.gap_boost = gap_boost
+        self.border_weight = border_weight
         self.grad_weight = grad_weight
         self.stem_norm_weight = stem_norm_weight
         self.cldice_weight = cldice_weight
@@ -120,6 +124,7 @@ class GlobalGlyphLossV46(nn.Module):
         sample_weight: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         crop = 4
+        # [B, 1, H, W] -> [B, 1, H-2*crop, W-2*crop]
         p = pred_sdf[:, :, crop:-crop, crop:-crop]
         t = target_sdf[:, :, crop:-crop, crop:-crop]
         f = flow_px[:, :, crop:-crop, crop:-crop]
@@ -133,12 +138,43 @@ class GlobalGlyphLossV46(nn.Module):
             sw_norm = None
             sw4 = None
 
-        # 1. Boundary-weighted + thin-ink/dot-boosted SDF L1
-        near_edge = (t.abs() < 0.35).float()
-        thin_ink = ((t > 0.0) & (t < 0.28)).float()
-        weights = 1.0 + self.boundary_weight * near_edge + self.thin_ink_boost * thin_ink
-        err_l1 = (p - t).abs()
-        per_sdf = (weights * err_l1).mean(dim=(1, 2, 3))
+        # 0. FP32 outer-border background supervision on the 4-pixel ring excluded by `crop`
+        # Prevents conv zero-padding biases from drifting > 0 at x ≈ -95 UPEM over multi-round fine-tuning.
+        # Shapes: p_full32, t_full32: [B, 1, H, W] -> border_mask: [1, 1, H, W] -> per_border: [B]
+        p_full32 = pred_sdf.float()
+        t_full32 = target_sdf.float()
+        border_mask = torch.ones((1, 1, p_full32.size(2), p_full32.size(3)), device=p.device, dtype=torch.float32)
+        border_mask[:, :, crop:-crop, crop:-crop] = 0.0
+        border_err = (p_full32 - t_full32).abs() + 4.0 * F.relu(p_full32 + 0.50)
+        per_border = (border_mask * border_err).sum(dim=(1, 2, 3)) / border_mask.sum().clamp_min(1.0)
+        loss_border = self.border_weight * self._weighted_batch_mean(per_border, sw_norm)
+
+        # Compute 2nd-order target derivatives in FP32 to avoid BF16 cancellation in narrow valleys
+        # Shapes: p32, t32: [B, 1, Hc, Wc] -> txx32, tyy32, lap_t32: [B, 1, Hc, Wc]
+        p32 = p.float()
+        t32 = t.float()
+        txx32 = F.conv2d(t32, self.dxx, padding=1)
+        tyy32 = F.conv2d(t32, self.dyy, padding=1)
+        t_curv32 = txx32.abs() + tyy32.abs()
+        lap_t32 = txx32 + tyy32
+
+        # 1. Boundary-weighted + thin-ink/dot-boosted + narrow-gap-preserved SDF L1 (FP32 accumulation)
+        # Along the Voronoi valley crease between two close strokes (`-0.30 < t < 0`), `-edt` has a
+        # sharp local minimum so `lap_t32 = txx + tyy > 0.03`. Boosting this crease & penalizing
+        # upward positive bridging (`p32 > t32`) counteracts `thin_ink_boost` bias and prevents
+        # adjacent Bold dots (`您/尔`, `蜮/戈`, `怼/心`) from fusing into neighbouring strokes.
+        near_edge = (t32.abs() < 0.35).float()
+        thin_ink = ((t32 > 0.0) & (t32 < 0.28)).float()
+        narrow_gap = ((t32 < 0.0) & (t32 > -0.30) & (lap_t32 > 0.03)).float()
+        weights = (
+            1.0
+            + self.boundary_weight * near_edge
+            + self.thin_ink_boost * thin_ink
+            + self.gap_boost * narrow_gap
+        )
+        err_l1 = (p32 - t32).abs()
+        gap_bridge = self.gap_boost * narrow_gap * F.relu(p32 - t32)
+        per_sdf = (weights * err_l1 + gap_bridge).mean(dim=(1, 2, 3))
         loss_sdf = self._weighted_batch_mean(per_sdf, sw_norm)
 
         # 2. Surface-normal gradient consistency
@@ -149,22 +185,17 @@ class GlobalGlyphLossV46(nn.Module):
         loss_grad = self._weighted_batch_mean(per_grad, sw_norm)
 
         # 3. Area-normalized straight-stem normal loss
-        txx = F.conv2d(t, self.dxx.to(dtype=t.dtype), padding=1)
-        tyy = F.conv2d(t, self.dyy.to(dtype=t.dtype), padding=1)
-        t_curv = txx.abs() + tyy.abs()
-        stem_mask = ((t.abs() < 0.30) & (t_curv < 0.16)).float()
+        stem_mask = ((t32.abs() < 0.30) & (t_curv32 < 0.16)).float()
         if sw4 is not None:
-            stem_mask = stem_mask * sw4.to(dtype=stem_mask.dtype)
+            stem_mask = stem_mask * sw4
 
         p_norm = torch.sqrt(pgx * pgx + pgy * pgy + 1e-6)
         t_norm = torch.sqrt(tgx * tgx + tgy * tgy + 1e-6)
         pnx, pny = pgx / p_norm, pgy / p_norm
         tnx, tny = tgx / t_norm, tgy / t_norm
-        loss_stem_norm = (stem_mask * ((pnx - tnx).abs() + (pny - tny).abs())).sum() / stem_mask.sum().clamp_min(16.0)
+        loss_stem_norm = (stem_mask.to(dtype=pnx.dtype) * ((pnx - tnx).abs() + (pny - tny).abs())).sum() / stem_mask.sum().clamp_min(16.0)
 
         # 4. Soft-clDice & 5. Soft IoU (FP32)
-        p32 = p.float()
-        t32 = t.float()
         pred_ink = torch.sigmoid(p32 * 16.0)
         targ_ink = torch.sigmoid(t32 * 16.0)
         s_pred = self.soft_skel(pred_ink)
@@ -212,7 +243,6 @@ class GlobalGlyphLossV46(nn.Module):
         kappa_p = (dpnx_dx + dpny_dy).clamp(-2.0, 2.0)
         kappa_t = (dtnx_dx + dtny_dy).clamp(-2.0, 2.0)
 
-        t_curv32 = t_curv.float()
         curve_mask = ((t32.abs() < 0.30) & (t_gnorm > 0.5 * expected_gnorm) & (t_curv32 >= 0.04) & (t_curv32 < 0.55)).float()
         if sw4 is not None:
             curve_mask = curve_mask * sw4
@@ -241,6 +271,7 @@ class GlobalGlyphLossV46(nn.Module):
 
         total = (
             loss_sdf
+            + loss_border
             + self.grad_weight * loss_grad
             + self.stem_norm_weight * loss_stem_norm
             + self.cldice_weight * loss_cldice
@@ -255,6 +286,8 @@ class GlobalGlyphLossV46(nn.Module):
 
         metrics = {
             "sdf_l1": float(loss_sdf.detach()),
+            "border_l1": float(loss_border.detach()),
+            "gap_bridge": float(gap_bridge.mean().detach()),
             "grad_l1": float(loss_grad.detach()),
             "stem_norm": float(loss_stem_norm.detach()),
             "cldice": float(loss_cldice.detach()),

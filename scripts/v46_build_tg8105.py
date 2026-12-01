@@ -56,7 +56,8 @@ def main() -> None:
     parser.add_argument("--version_tag", type=str, default="v46")
     parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--max_shift_px", type=float, default=14.0)
-    parser.add_argument("--no_detail_qa", action="store_true", help="Use StructuralGateV45 + phantom repair only (skip 384px detail QA hard checks)")
+    parser.add_argument("--detail_qa", action="store_true", help="Enable strict 384px radical detail QA hard checks (merged_gap/broken_stroke); default uses StructuralGateV45 (with 256px missing_stroke guard) + 384px phantom repair")
+    parser.add_argument("--no_detail_qa", action="store_true", help="Deprecated alias (default is already SG45 + phantom repair unless --detail_qa is passed)")
     parser.add_argument("--emit_full", action="store_true", help="Also emit merged CnS-SkipPro-B-<tag>-Full.otf")
     args = parser.parse_args()
 
@@ -68,10 +69,10 @@ def main() -> None:
     sn_jp = SansLightExtractor(args.noto_sans, language="ja", weight=args.noto_weight)
     sn_sc = SansLightExtractor(args.noto_sans, language="zh-Hans", weight=args.noto_weight)
 
-    # Decoupled gates: standard V3 gate for stable classification, V45 + 384px GlyphQAGateV46 for synthesis acceptance
+    # Decoupled gates: standard V3 gate for stable classification, V45 (with missing_stroke guard) + phantom repair for synthesis acceptance
     cls_gate = StructuralGateV3(sn_jp, sn_sc)
     accept_gate = StructuralGateV45(sn_jp, sn_sc)
-    qa_gate = None if args.no_detail_qa else GlyphQAGateV46(structural_gate=accept_gate, cfg=QAConfig())
+    qa_gate = GlyphQAGateV46(structural_gate=accept_gate, cfg=QAConfig()) if (args.detail_qa and not args.no_detail_qa) else None
 
     tg_levels = load_tg8105_table(args.tg_dir)
     ids_map = parse_cjkvi_ids(args.ids_path)

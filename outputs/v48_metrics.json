@@ -1,0 +1,39 @@
+{
+  "elapsed_sec": 2249.5,
+  "tonggui_total": 8105,
+  "missing_targets": 4101,
+  "missing_packed": 4091,
+  "variant_targets": 1323,
+  "variants_packed": 934,
+  "blocked_to_review": 399,
+  "gate_pass_rate": 0.9264,
+  "zero_mid_share": 0.161,
+  "total_snapped_segs": 142632,
+  "total_line_segs": 174466,
+  "total_reverted_contours": 15061,
+  "total_dropped_speckles": 23,
+  "total_repaired_phantoms": 2,
+  "tier_breakdown_missing": {
+    "Tier3_GlobalSDF_v46": 4091
+  },
+  "tier_breakdown_variants": {
+    "Tier3_GlobalSDF_v46": 934
+  },
+  "keep_policy_12_tg": 8,
+  "keep_same_gid": 1453,
+  "keep_v1_v2_exempt": 349,
+  "keep_already_sc": 871,
+  "merged_tg_coverage_by_level": {
+    "1": 3493,
+    "2": 2999,
+    "3": 1603
+  },
+  "merged_tg_total_covered": 8095,
+  "model": "GlobalGlyphTransformerV46 d=768 L=4 H=12 in_ch=5 local_attn_32 max_shift=14.0",
+  "invariants": {
+    "missing_disjoint_variants": true,
+    "missing_disjoint_base": true,
+    "variants_subset_base": true,
+    "hard_keep_12_point_exact": true
+  }
+}

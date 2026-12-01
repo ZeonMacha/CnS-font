@@ -66,6 +66,7 @@ class VecParams:
     verify_tol_u: float = 3.2         # max deviation vs raw iso-line before refit
     min_island_u2: float = 140.0      # drop specks smaller than this
     min_hole_u2: float = 110.0        # drop pinholes smaller than this
+    border_clear_px: int = 3          # clear unsupervised outer SDF frame (prevents crop=4 border needles)
     integer_coords: bool = True
 
 
@@ -289,8 +290,22 @@ def _reparam(pts, bez, u):
 def _fit_cubic(pts: np.ndarray, t0: np.ndarray, t1: np.ndarray, tol: float, depth: int = 0) -> List[Seg]:
     """t0 = unit tangent leaving pts[0]; t1 = unit tangent *into* pts[-1] pointing backwards (Schneider)."""
     n = len(pts)
-    if n == 2 or float(np.linalg.norm(pts[-1] - pts[0])) < 1e-6:
-        L = float(np.linalg.norm(pts[-1] - pts[0])) / 3.0
+    chord_len = float(np.linalg.norm(pts[-1] - pts[0]))
+    if n == 2:
+        L = chord_len / 3.0
+        return [Seg("C", pts[0].copy(), pts[-1].copy(), pts[0] + L * t0, pts[-1] + L * t1)]
+    if chord_len < 1e-6:
+        # Closed or near-closed polyline passed to _fit_cubic: split at midpoint so chord > 0
+        # instead of collapsing an entire loop into a zero-length degenerate cubic.
+        if n >= 6 and depth < 7:
+            mid = n // 2
+            tc = _unit(pts[mid - 1] - pts[min(n - 1, mid + 1)])
+            left = _fit_cubic(pts[: mid + 1], t0, tc, tol, depth + 1)
+            right = _fit_cubic(pts[mid:], -tc, t1, tol, depth + 1)
+            left[-1].smooth_end = True
+            right[0].smooth_start = True
+            return left + right
+        L = chord_len / 3.0
         return [Seg("C", pts[0].copy(), pts[-1].copy(), pts[0] + L * t0, pts[-1] + L * t1)]
     u = _chord_param(pts)
     bez = _gen_bezier(pts, u, t0, t1)
@@ -403,9 +418,14 @@ def _try_single_cubic(pts: np.ndarray, t0: np.ndarray, t1: np.ndarray, tol: floa
     if len(pts) < 2:
         return None
     chord = float(np.linalg.norm(pts[-1] - pts[0]))
-    if len(pts) == 2 or chord < 1e-6:
+    if len(pts) == 2:
+        if chord < 1e-6:
+            return None
         L = chord / 3.0
         return Seg("C", pts[0].copy(), pts[-1].copy(), pts[0] + L * t0, pts[-1] + L * t1)
+    if chord < 1e-3:
+        # Closed / near-closed loop (pts[0] ≈ pts[-1]): never collapse to a single zero-chord point cubic.
+        return None
     u = _chord_param(pts)
     bez = _gen_bezier(pts, u, t0, t1)
     err, _ = _max_err(pts, bez, u)
@@ -650,6 +670,29 @@ def _fit_closed(p: np.ndarray, prm: VecParams, st: VecStats, smooth_iters: int) 
             f[-1].smooth_end = True
             segs.extend(f)
         return segs
+    if len(corners) == 1:
+        # Single-corner teardrop (e.g. pointed dot `丶`, short `撇` `丿`, or `提` `㇀`):
+        # Roll contour so p_rot[0] is the crisp tip corner, smooth as an open loop with pinned tip
+        # so the rounded opposite head stays G1-smooth, and split at the antipodal furthest point.
+        c0 = corners[0]
+        p_rot = np.roll(p, -c0, axis=0)
+        ps_open = _taubin_open(np.vstack([p_rot, p_rot[:1]]), smooth_iters)
+        ps_rot = ps_open[:-1]
+        dists = np.linalg.norm(ps_rot - ps_rot[0], axis=1)
+        c_opp = int(np.argmax(dists))
+        if 2 <= c_opp <= n - 2:
+            st.corners += 1
+            # Tangent at antipodal apex is perpendicular to chord (ps_rot[c_opp] - ps_rot[0]) and G1 continuous
+            w_tan = min(3, c_opp, n - c_opp)
+            t_apex = _unit(ps_rot[c_opp + w_tan] - ps_rot[c_opp - w_tan])
+            sub1 = ps_open[: c_opp + 1]
+            sub2 = ps_open[c_opp:]
+            segs1 = _fit_section(sub1, prm, st, t_end=t_apex)
+            segs2 = _fit_section(sub2, prm, st, t_start=t_apex)
+            if segs1 and segs2:
+                segs1[-1].smooth_end = True
+                segs2[0].smooth_start = True
+                return segs1 + segs2
     st.corners += len(corners)
     segs = []
     for k in range(len(corners)):
@@ -685,7 +728,14 @@ def _segs_to_cmds(segs: List[Seg], integer: bool) -> List[DrawCmd]:
 
 def sdf_iso_contours_upem(sdf: np.ndarray, prm: VecParams) -> List[np.ndarray]:
     """Sub-pixel zero-level contours of a [-1,1] SDF (+ inside) mapped to UPEM (y up)."""
-    s = sdf.astype(np.float32)
+    s = sdf.astype(np.float32, copy=True)
+    bc = int(getattr(prm, "border_clear_px", 0))
+    if bc > 0 and s.shape[0] > 2 * bc and s.shape[1] > 2 * bc:
+        # Clear outer unsupervised padding ring (82+ UPEM outside [0, 1000] em-box)
+        s[:bc, :] = -1.0
+        s[-bc:, :] = -1.0
+        s[:, :bc] = -1.0
+        s[:, -bc:] = -1.0
     if prm.pre_sigma_px > 0:
         s = gaussian_filter(s, prm.pre_sigma_px, mode="nearest")
     up = max(1, int(prm.upsample))
@@ -755,6 +805,15 @@ def polylines_to_cmds(polys: List[np.ndarray], prm: Optional[VecParams] = None,
     keep: List[Tuple[np.ndarray, int]] = []
     for p, d in zip(rs, depths):
         a = abs(_signed_area(p))
+        # Drop exterior canvas-border needles sitting >80u outside the 1000-UPEM em-box
+        if (
+            float(p[:, 0].max()) <= -80.0
+            or float(p[:, 0].min()) >= 1080.0
+            or float(p[:, 1].max()) <= -200.0
+            or float(p[:, 1].min()) >= 960.0
+        ):
+            st.dropped_specks += 1
+            continue
         if d % 2 == 0 and a < prm.min_island_u2:
             st.dropped_specks += 1
             continue
@@ -790,6 +849,11 @@ def polylines_to_cmds(polys: List[np.ndarray], prm: Optional[VecParams] = None,
                 dv2, _ = cKDTree(samp2).query(p)
                 if float(dv2.max()) < float(dv.max()):
                     segs, dv, st_c = segs2, dv2, st_c2
+        c_cmds = _segs_to_cmds(segs, prm.integer_coords)
+        # Guard against rounding-collapsed contours (< 3 commands or < 5 UPEM^2 area)
+        if len(c_cmds) <= 2 or abs(_signed_area(samp)) < 5.0:
+            st.dropped_specks += 1
+            continue
         devs.append(dv)
         st.contours += 1
         st.corners += st_c.corners
@@ -798,7 +862,7 @@ def polylines_to_cmds(polys: List[np.ndarray], prm: Optional[VecParams] = None,
         st.lines += sum(1 for s in segs if s.kind == "L")
         st.curves += sum(1 for s in segs if s.kind == "C")
         st.contour_len_u += float(np.sum(np.linalg.norm(np.diff(np.vstack([p, p[:1]]), axis=0), axis=1)))
-        all_cmds.extend(_segs_to_cmds(segs, prm.integer_coords))
+        all_cmds.extend(c_cmds)
     if devs:
         dd = np.concatenate(devs)
         st.max_dev_u = float(dd.max())

@@ -1,0 +1,635 @@
+{
+  "model": "GlobalGlyphTransformerV46",
+  "params": 36356572,
+  "in_channels": 5,
+  "use_radical_mask": true,
+  "use_local_attn_32": true,
+  "mc_dropout": 0.08,
+  "noto_sans": "NotoSansCJK-Regular.ttc",
+  "noto_weight": 300,
+  "extra_target_otf": null,
+  "extra_npz": "/home/llm24g/cns_font/datasets/v47_human_radicals.npz",
+  "extra_loss_weight": 1.0,
+  "extra_sample_boost": 3.5,
+  "extra_mix_ratio": 0.22,
+  "n_primary_train": 7712,
+  "n_extra_train": 301,
+  "n_val": 200,
+  "resumed_from": "/home/llm24g/cns_font/checkpoints/v47_zh_sdf_global.pt",
+  "total_time_sec": 728.8,
+  "epoch_logs": [
+    {
+      "sdf_l1": 0.13484,
+      "border_l1": 0.11129,
+      "gap_bridge": 0.00111,
+      "grad_l1": 0.00494,
+      "stem_norm": 0.09595,
+      "cldice": 0.02092,
+      "soft_iou": 0.7883,
+      "flow_tv": 0.00021,
+      "eikonal": 0.01341,
+      "fog_loss": 0.00056,
+      "curv_l1": 0.16645,
+      "curv_tv": 0.0724,
+      "uncert_nll": -2.55965,
+      "extra_draw_share": 0.2057,
+      "val_sdf_l1": 0.03294,
+      "val_iou": 0.91426,
+      "val_fog": 0.0092,
+      "val_unc": 0.0317,
+      "val_n": 200,
+      "val_by_group": {
+        "has_zi": {
+          "n": 8,
+          "l1": 0.03465,
+          "iou": 0.91335,
+          "fog": 0.0091
+        },
+        "jin_radical": {
+          "n": 10,
+          "l1": 0.02768,
+          "iou": 0.9246,
+          "fog": 0.0127
+        },
+        "left_口": {
+          "n": 9,
+          "l1": 0.0275,
+          "iou": 0.93265,
+          "fog": 0.007
+        },
+        "left_子": {
+          "n": 7,
+          "l1": 0.02938,
+          "iou": 0.9371,
+          "fog": 0.0061
+        },
+        "left_扌": {
+          "n": 10,
+          "l1": 0.03002,
+          "iou": 0.92565,
+          "fog": 0.0091
+        },
+        "left_木": {
+          "n": 12,
+          "l1": 0.03747,
+          "iou": 0.91452,
+          "fog": 0.0092
+        },
+        "left_氵": {
+          "n": 13,
+          "l1": 0.0306,
+          "iou": 0.92024,
+          "fog": 0.0098
+        },
+        "other": {
+          "n": 105,
+          "l1": 0.03505,
+          "iou": 0.9059,
+          "fog": 0.009
+        },
+        "shi_radical": {
+          "n": 7,
+          "l1": 0.03238,
+          "iou": 0.91561,
+          "fog": 0.0096
+        },
+        "si_radical": {
+          "n": 9,
+          "l1": 0.0288,
+          "iou": 0.92567,
+          "fog": 0.0117
+        },
+        "simp_other": {
+          "n": 1,
+          "l1": 0.02135,
+          "iou": 0.95687,
+          "fog": 0.0
+        },
+        "yan_radical": {
+          "n": 9,
+          "l1": 0.02744,
+          "iou": 0.92616,
+          "fog": 0.0092
+        }
+      },
+      "val_extra_l1": 0.04044,
+      "val_extra_iou": 0.88901,
+      "val_extra_fog": 0.0068,
+      "epoch": 1,
+      "stage": 2,
+      "lr": 2.5e-05,
+      "sec": 121.6
+    },
+    {
+      "sdf_l1": 0.13829,
+      "border_l1": 0.01157,
+      "gap_bridge": 0.00114,
+      "grad_l1": 0.00488,
+      "stem_norm": 0.09784,
+      "cldice": 0.02078,
+      "soft_iou": 0.78873,
+      "flow_tv": 0.00034,
+      "eikonal": 0.01304,
+      "fog_loss": 0.00059,
+      "curv_l1": 0.17392,
+      "curv_tv": 0.07193,
+      "uncert_nll": -2.5178,
+      "extra_draw_share": 0.2186,
+      "val_sdf_l1": 0.03286,
+      "val_iou": 0.91268,
+      "val_fog": 0.0092,
+      "val_unc": 0.0317,
+      "val_n": 200,
+      "val_by_group": {
+        "has_zi": {
+          "n": 8,
+          "l1": 0.03303,
+          "iou": 0.91354,
+          "fog": 0.0088
+        },
+        "jin_radical": {
+          "n": 10,
+          "l1": 0.0288,
+          "iou": 0.92007,
+          "fog": 0.0129
+        },
+        "left_口": {
+          "n": 9,
+          "l1": 0.02766,
+          "iou": 0.93089,
+          "fog": 0.0072
+        },
+        "left_子": {
+          "n": 7,
+          "l1": 0.0309,
+          "iou": 0.93065,
+          "fog": 0.0062
+        },
+        "left_扌": {
+          "n": 10,
+          "l1": 0.0296,
+          "iou": 0.92637,
+          "fog": 0.0096
+        },
+        "left_木": {
+          "n": 12,
+          "l1": 0.03644,
+          "iou": 0.91674,
+          "fog": 0.0094
+        },
+        "left_氵": {
+          "n": 13,
+          "l1": 0.03111,
+          "iou": 0.9164,
+          "fog": 0.0096
+        },
+        "other": {
+          "n": 105,
+          "l1": 0.03493,
+          "iou": 0.90441,
+          "fog": 0.0089
+        },
+        "shi_radical": {
+          "n": 7,
+          "l1": 0.03169,
+          "iou": 0.91639,
+          "fog": 0.0095
+        },
+        "si_radical": {
+          "n": 9,
+          "l1": 0.02816,
+          "iou": 0.9264,
+          "fog": 0.0124
+        },
+        "simp_other": {
+          "n": 1,
+          "l1": 0.02545,
+          "iou": 0.93457,
+          "fog": 0.0
+        },
+        "yan_radical": {
+          "n": 9,
+          "l1": 0.02755,
+          "iou": 0.92287,
+          "fog": 0.0093
+        }
+      },
+      "val_extra_l1": 0.04071,
+      "val_extra_iou": 0.88899,
+      "val_extra_fog": 0.0068,
+      "epoch": 2,
+      "stage": 2,
+      "lr": 2.2612712429686845e-05,
+      "sec": 121.0
+    },
+    {
+      "sdf_l1": 0.13607,
+      "border_l1": 0.01109,
+      "gap_bridge": 0.00112,
+      "grad_l1": 0.00482,
+      "stem_norm": 0.09684,
+      "cldice": 0.02065,
+      "soft_iou": 0.78876,
+      "flow_tv": 0.00029,
+      "eikonal": 0.01303,
+      "fog_loss": 0.00057,
+      "curv_l1": 0.17123,
+      "curv_tv": 0.07209,
+      "uncert_nll": -2.53579,
+      "extra_draw_share": 0.2141,
+      "val_sdf_l1": 0.03268,
+      "val_iou": 0.91264,
+      "val_fog": 0.0096,
+      "val_unc": 0.0312,
+      "val_n": 200,
+      "val_by_group": {
+        "has_zi": {
+          "n": 8,
+          "l1": 0.03367,
+          "iou": 0.91294,
+          "fog": 0.0093
+        },
+        "jin_radical": {
+          "n": 10,
+          "l1": 0.02809,
+          "iou": 0.91961,
+          "fog": 0.0138
+        },
+        "left_口": {
+          "n": 9,
+          "l1": 0.02813,
+          "iou": 0.92765,
+          "fog": 0.0075
+        },
+        "left_子": {
+          "n": 7,
+          "l1": 0.03111,
+          "iou": 0.92847,
+          "fog": 0.0065
+        },
+        "left_扌": {
+          "n": 10,
+          "l1": 0.02939,
+          "iou": 0.92544,
+          "fog": 0.0096
+        },
+        "left_木": {
+          "n": 12,
+          "l1": 0.03703,
+          "iou": 0.91457,
+          "fog": 0.0098
+        },
+        "left_氵": {
+          "n": 13,
+          "l1": 0.0304,
+          "iou": 0.91796,
+          "fog": 0.0103
+        },
+        "other": {
+          "n": 105,
+          "l1": 0.03469,
+          "iou": 0.90524,
+          "fog": 0.0094
+        },
+        "shi_radical": {
+          "n": 7,
+          "l1": 0.03131,
+          "iou": 0.91619,
+          "fog": 0.01
+        },
+        "si_radical": {
+          "n": 9,
+          "l1": 0.02699,
+          "iou": 0.9282,
+          "fog": 0.0128
+        },
+        "simp_other": {
+          "n": 1,
+          "l1": 0.02239,
+          "iou": 0.93484,
+          "fog": 0.0
+        },
+        "yan_radical": {
+          "n": 9,
+          "l1": 0.02826,
+          "iou": 0.91838,
+          "fog": 0.0092
+        }
+      },
+      "val_extra_l1": 0.0415,
+      "val_extra_iou": 0.886,
+      "val_extra_fog": 0.0073,
+      "epoch": 3,
+      "stage": 2,
+      "lr": 1.6362712429686846e-05,
+      "sec": 121.4
+    },
+    {
+      "sdf_l1": 0.12959,
+      "border_l1": 0.01086,
+      "gap_bridge": 0.00106,
+      "grad_l1": 0.00468,
+      "stem_norm": 0.0941,
+      "cldice": 0.01976,
+      "soft_iou": 0.78979,
+      "flow_tv": 0.00017,
+      "eikonal": 0.01265,
+      "fog_loss": 0.00053,
+      "curv_l1": 0.16365,
+      "curv_tv": 0.07233,
+      "uncert_nll": -2.58453,
+      "extra_draw_share": 0.2174,
+      "val_sdf_l1": 0.03201,
+      "val_iou": 0.91483,
+      "val_fog": 0.0092,
+      "val_unc": 0.0291,
+      "val_n": 200,
+      "val_by_group": {
+        "has_zi": {
+          "n": 8,
+          "l1": 0.03299,
+          "iou": 0.91378,
+          "fog": 0.0087
+        },
+        "jin_radical": {
+          "n": 10,
+          "l1": 0.02758,
+          "iou": 0.92355,
+          "fog": 0.0131
+        },
+        "left_口": {
+          "n": 9,
+          "l1": 0.02739,
+          "iou": 0.93115,
+          "fog": 0.0073
+        },
+        "left_子": {
+          "n": 7,
+          "l1": 0.03029,
+          "iou": 0.93309,
+          "fog": 0.0059
+        },
+        "left_扌": {
+          "n": 10,
+          "l1": 0.0286,
+          "iou": 0.9292,
+          "fog": 0.0093
+        },
+        "left_木": {
+          "n": 12,
+          "l1": 0.03627,
+          "iou": 0.9154,
+          "fog": 0.0096
+        },
+        "left_氵": {
+          "n": 13,
+          "l1": 0.02995,
+          "iou": 0.91866,
+          "fog": 0.01
+        },
+        "other": {
+          "n": 105,
+          "l1": 0.03408,
+          "iou": 0.90685,
+          "fog": 0.009
+        },
+        "shi_radical": {
+          "n": 7,
+          "l1": 0.03016,
+          "iou": 0.91962,
+          "fog": 0.0097
+        },
+        "si_radical": {
+          "n": 9,
+          "l1": 0.02712,
+          "iou": 0.9282,
+          "fog": 0.0123
+        },
+        "simp_other": {
+          "n": 1,
+          "l1": 0.02057,
+          "iou": 0.9475,
+          "fog": 0.0
+        },
+        "yan_radical": {
+          "n": 9,
+          "l1": 0.02641,
+          "iou": 0.92561,
+          "fog": 0.0089
+        }
+      },
+      "val_extra_l1": 0.04039,
+      "val_extra_iou": 0.88788,
+      "val_extra_fog": 0.0071,
+      "epoch": 4,
+      "stage": 2,
+      "lr": 8.637287570313159e-06,
+      "sec": 121.3
+    },
+    {
+      "sdf_l1": 0.12406,
+      "border_l1": 0.01097,
+      "gap_bridge": 0.00101,
+      "grad_l1": 0.00456,
+      "stem_norm": 0.09175,
+      "cldice": 0.01987,
+      "soft_iou": 0.79016,
+      "flow_tv": 7e-05,
+      "eikonal": 0.01235,
+      "fog_loss": 0.00049,
+      "curv_l1": 0.15733,
+      "curv_tv": 0.07202,
+      "uncert_nll": -2.63075,
+      "extra_draw_share": 0.2238,
+      "val_sdf_l1": 0.03195,
+      "val_iou": 0.9148,
+      "val_fog": 0.0093,
+      "val_unc": 0.0278,
+      "val_n": 200,
+      "val_by_group": {
+        "has_zi": {
+          "n": 8,
+          "l1": 0.03305,
+          "iou": 0.91347,
+          "fog": 0.0085
+        },
+        "jin_radical": {
+          "n": 10,
+          "l1": 0.0278,
+          "iou": 0.92227,
+          "fog": 0.0134
+        },
+        "left_口": {
+          "n": 9,
+          "l1": 0.0272,
+          "iou": 0.9306,
+          "fog": 0.0072
+        },
+        "left_子": {
+          "n": 7,
+          "l1": 0.03019,
+          "iou": 0.9335,
+          "fog": 0.0059
+        },
+        "left_扌": {
+          "n": 10,
+          "l1": 0.02878,
+          "iou": 0.92869,
+          "fog": 0.0091
+        },
+        "left_木": {
+          "n": 12,
+          "l1": 0.03598,
+          "iou": 0.91635,
+          "fog": 0.0093
+        },
+        "left_氵": {
+          "n": 13,
+          "l1": 0.02992,
+          "iou": 0.91906,
+          "fog": 0.0096
+        },
+        "other": {
+          "n": 105,
+          "l1": 0.03398,
+          "iou": 0.90686,
+          "fog": 0.0092
+        },
+        "shi_radical": {
+          "n": 7,
+          "l1": 0.02997,
+          "iou": 0.92083,
+          "fog": 0.0096
+        },
+        "si_radical": {
+          "n": 9,
+          "l1": 0.02717,
+          "iou": 0.92829,
+          "fog": 0.012
+        },
+        "simp_other": {
+          "n": 1,
+          "l1": 0.02296,
+          "iou": 0.94058,
+          "fog": 0.0
+        },
+        "yan_radical": {
+          "n": 9,
+          "l1": 0.02638,
+          "iou": 0.92529,
+          "fog": 0.0088
+        }
+      },
+      "val_extra_l1": 0.0395,
+      "val_extra_iou": 0.89091,
+      "val_extra_fog": 0.007,
+      "epoch": 5,
+      "stage": 2,
+      "lr": 2.3872875703131583e-06,
+      "sec": 121.2
+    },
+    {
+      "sdf_l1": 0.12206,
+      "border_l1": 0.01109,
+      "gap_bridge": 0.00099,
+      "grad_l1": 0.00453,
+      "stem_norm": 0.09099,
+      "cldice": 0.01988,
+      "soft_iou": 0.79018,
+      "flow_tv": 2e-05,
+      "eikonal": 0.01215,
+      "fog_loss": 0.00048,
+      "curv_l1": 0.15454,
+      "curv_tv": 0.07194,
+      "uncert_nll": -2.65131,
+      "extra_draw_share": 0.2149,
+      "val_sdf_l1": 0.03175,
+      "val_iou": 0.91504,
+      "val_fog": 0.0094,
+      "val_unc": 0.0277,
+      "val_n": 200,
+      "val_by_group": {
+        "has_zi": {
+          "n": 8,
+          "l1": 0.03276,
+          "iou": 0.91411,
+          "fog": 0.0087
+        },
+        "jin_radical": {
+          "n": 10,
+          "l1": 0.0275,
+          "iou": 0.92258,
+          "fog": 0.0135
+        },
+        "left_口": {
+          "n": 9,
+          "l1": 0.02709,
+          "iou": 0.93053,
+          "fog": 0.0074
+        },
+        "left_子": {
+          "n": 7,
+          "l1": 0.0298,
+          "iou": 0.93381,
+          "fog": 0.0059
+        },
+        "left_扌": {
+          "n": 10,
+          "l1": 0.02886,
+          "iou": 0.9287,
+          "fog": 0.0092
+        },
+        "left_木": {
+          "n": 12,
+          "l1": 0.03592,
+          "iou": 0.91625,
+          "fog": 0.0097
+        },
+        "left_氵": {
+          "n": 13,
+          "l1": 0.02941,
+          "iou": 0.91995,
+          "fog": 0.0099
+        },
+        "other": {
+          "n": 105,
+          "l1": 0.03379,
+          "iou": 0.90718,
+          "fog": 0.0091
+        },
+        "shi_radical": {
+          "n": 7,
+          "l1": 0.02985,
+          "iou": 0.92073,
+          "fog": 0.0096
+        },
+        "si_radical": {
+          "n": 9,
+          "l1": 0.02697,
+          "iou": 0.928,
+          "fog": 0.0126
+        },
+        "simp_other": {
+          "n": 1,
+          "l1": 0.02281,
+          "iou": 0.9432,
+          "fog": 0.0
+        },
+        "yan_radical": {
+          "n": 9,
+          "l1": 0.02631,
+          "iou": 0.92468,
+          "fog": 0.0091
+        }
+      },
+      "val_extra_l1": 0.03961,
+      "val_extra_iou": 0.88991,
+      "val_extra_fog": 0.0072,
+      "epoch": 6,
+      "stage": 2,
+      "lr": 0.0,
+      "sec": 121.4
+    }
+  ],
+  "checkpoint": "/home/llm24g/cns_font/checkpoints/v48_zh_sdf_global.pt"
+}

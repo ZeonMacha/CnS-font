@@ -33,7 +33,7 @@ from skimage.morphology import skeletonize
 
 from src.v2.component_bank import cmds_to_islands, transform_cmds
 from src.v2.hb_outlines import BBox, DrawCmd, cmds_to_bbox, rasterize_cmds
-from src.v3.hb_light import align_cmds_to_bbox
+from src.v3.hb_light import align_cmds_to_bbox, upem_box_to_mask
 from src.v46.vectorize_v46 import VecParams, _signed_area, cmds_to_polylines, sdf_iso_contours_upem
 
 QA_CANVAS = 384
@@ -51,6 +51,9 @@ class QAConfig:
     extra_stroke_max_overlap: float = 0.08
     broken_cov_thresh: float = 0.15
     broken_dist_u: float = 16.0
+    missing_stroke_min_px: int = 20
+    missing_stroke_dist_u: float = 25.0
+    missing_stroke_min_cov: float = 0.25
     merged_gap_min_dist_u: float = 30.0
     filled_counter_min_rad_u: float = 30.0
     spurious_counter_min_rad_u: float = 12.0
@@ -65,6 +68,7 @@ class QAConfig:
     w_fog: float = 25.0
     w_uncert: float = 10.0
     w_consensus: float = 20.0
+    w_missing_stroke: float = 35.0
     w_filled_counter: float = 18.0
     w_spurious_counter: float = 12.0
 
@@ -186,10 +190,11 @@ def analyze_topology_and_bulge_v46(
     cand_cmds: List[DrawCmd],
     ref_sc_cmds: List[DrawCmd],
     cfg: Optional[QAConfig] = None,
+    exempt_boxes: Optional[Sequence[BBox]] = None,
 ) -> Dict[str, float]:
     """
     Compute 384 px topology & stroke-width metrics:
-      - broken_stroke_count, merged_gap_count
+      - missing_stroke_count, broken_stroke_count, merged_gap_count
       - filled_counter_count, spurious_counter_count
       - blob_ratio (p98 / median stroke half-width), median_half_width_u, width_ratio
     """
@@ -204,6 +209,7 @@ def analyze_topology_and_bulge_v46(
 
     if not ref_bin.any() or not cand_bin.any():
         return {
+            "missing_stroke_count": 1 if ref_bin.any() else 0,
             "broken_stroke_count": 0,
             "merged_gap_count": 0,
             "filled_counter_count": 0,
@@ -213,9 +219,16 @@ def analyze_topology_and_bulge_v46(
             "width_ratio": 0.0,
         }
 
-    # 1. Connected components on ref and cand
+    ex_mask: Optional[np.ndarray] = None
+    if exempt_boxes:
+        ex_mask = np.zeros((s, s), dtype=bool)
+        for box in exempt_boxes:
+            ex_mask |= upem_box_to_mask(box, s, pad, margin_u=22.0)
+
+    # 1. Connected components on ref and cand + whole-candidate exterior distance field
     n_ref, ref_lbl = cv2.connectedComponents(ref_bin, connectivity=8)
     n_cand, cand_lbl = cv2.connectedComponents(cand_bin, connectivity=8)
+    cand_all_dt = edt(cand_bin == 0) * upx
 
     # Precompute distance transform per candidate island (only for islands with >= 12 px)
     cand_isl_dts: Dict[int, np.ndarray] = {}
@@ -224,19 +237,36 @@ def analyze_topology_and_bulge_v46(
         if int(cm.sum()) >= 12:
             cand_isl_dts[ci] = edt(~cm) * upx
 
-    # 2. Broken stroke check & dominant candidate owner per ref island
+    # 2. Missing stroke check, broken stroke check & dominant candidate owner per ref island
+    missing_count = 0
     broken_count = 0
     ref_owner: Dict[int, int] = {}
     ref_masks: Dict[int, np.ndarray] = {}
 
     for ri in range(1, n_ref):
         rm = ref_lbl == ri
-        if int(rm.sum()) < 16:
+        n_rm = int(rm.sum())
+        if n_rm < 16:
+            continue
+        is_exempt = bool(ex_mask is not None and float((rm & ex_mask).mean()) > 0.45)
+        if n_rm >= cfg.missing_stroke_min_px and not is_exempt:
+            near_cov = float((cand_all_dt[rm] <= cfg.missing_stroke_dist_u).mean())
+            if near_cov < cfg.missing_stroke_min_cov:
+                missing_count += 1
+        if is_exempt:
             continue
         ref_masks[ri] = rm
         r_skel = skeletonize(rm)
         n_sk = int(r_skel.sum())
         if n_sk < 6:
+            # Short / circular dot whose medial skeleton has < 6 px: assign dominant owner directly via area mask
+            best_ci, best_cov = 0, 0.0
+            for ci, c_dt in cand_isl_dts.items():
+                cov = float((c_dt[rm] <= cfg.broken_dist_u).mean())
+                if cov > best_cov:
+                    best_ci, best_cov = ci, cov
+            if best_ci > 0 and best_cov >= cfg.broken_cov_thresh:
+                ref_owner[ri] = best_ci
             continue
 
         covs: List[Tuple[int, float]] = []
@@ -328,6 +358,7 @@ def analyze_topology_and_bulge_v46(
     width_ratio = med_hw / max(cfg.skippro_median_half_width_u, 1e-3) if med_hw > 0 else 0.0
 
     return {
+        "missing_stroke_count": int(missing_count),
         "broken_stroke_count": int(broken_count),
         "merged_gap_count": int(merged_count),
         "filled_counter_count": int(filled_counters),
@@ -549,7 +580,9 @@ class GlyphQAGateV46:
                     sg_metrics[f"sg_{k}"] = float(gm_sg[k])
 
         # 3. 384 px topology & bulge metrics
-        topo = analyze_topology_and_bulge_v46(cmds_use, ref_sc_cmds, self.cfg)
+        topo = analyze_topology_and_bulge_v46(cmds_use, ref_sc_cmds, self.cfg, exempt_boxes=exempt_boxes)
+        if topo["missing_stroke_count"] > 0:
+            hard_reasons.append(f"missing_stroke={topo['missing_stroke_count']}")
         if topo["broken_stroke_count"] > 0:
             hard_reasons.append(f"broken_stroke={topo['broken_stroke_count']}")
         if topo["merged_gap_count"] > 0:
@@ -583,7 +616,8 @@ class GlyphQAGateV46:
         pen_fog = c.w_fog * max(0.0, fog_eff - 0.035)
         pen_unc = c.w_uncert * max(0.0, unc_eff - 0.05)
         pen_counter = (
-            c.w_filled_counter * float(topo["filled_counter_count"])
+            c.w_missing_stroke * float(topo["missing_stroke_count"])
+            + c.w_filled_counter * float(topo["filled_counter_count"])
             + c.w_spurious_counter * float(topo["spurious_counter_count"])
         )
         bonus_cons = c.w_consensus * float(consensus_iou) if consensus_iou is not None else 0.0
