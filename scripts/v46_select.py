@@ -19,19 +19,22 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+import cv2
 import numpy as np
+from PIL import Image
 from tqdm import tqdm
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.sdf_utils import mask_to_normalized_sdf
+from src.sdf_utils import mask_to_normalized_sdf, sdf_to_antialiased_gray
 from src.v2.component_bank import parse_cjkvi_ids
 from src.v2.hb_outlines import DrawCmd, SkipProOutlineExtractor, load_tg8105_table, rasterize_cmds
 from src.v3.hb_light import SansLightExtractor
@@ -126,8 +129,108 @@ def _export_pseudo_npz(
     return len(chosen)
 
 
+def _infer_version_tag(ckpt_path: Path) -> str:
+    """Infer a concise version tag from checkpoint filename (e.g. v48_zh_sdf_global.pt -> v48)."""
+    stem = ckpt_path.stem
+    stem = re.sub(r"_zh_sdf(?:_global|_light|_s\d+)?", "", stem)
+    stem = re.sub(r"[^0-9A-Za-z._-]+", "_", stem).strip("._-")
+    return stem or "unknown"
+
+
+def _sdf_to_bitmap_u8(
+    sdf: np.ndarray,
+    *,
+    trunc_px: float,
+    out_size: int = 256,
+    binary: bool = False,
+) -> np.ndarray:
+    """Convert raw normalized SDF [-1, 1] directly to uint8 grayscale [0=black ink, 255=white bg]."""
+    arr = sdf.astype(np.float32, copy=False)
+    scale = out_size / float(arr.shape[0])
+    if out_size != arr.shape[0] or out_size != arr.shape[1]:
+        arr = cv2.resize(arr, (out_size, out_size), interpolation=cv2.INTER_CUBIC)
+    if binary:
+        return np.where(arr >= 0.0, 0, 255).astype(np.uint8)
+    return sdf_to_antialiased_gray(arr, trunc_px=trunc_px * scale)
+
+
+def _run_direct_bmp_mode(
+    args: argparse.Namespace,
+    target_chars: List[str],
+    ids_map: Dict[str, str],
+    t0: float,
+) -> None:
+    """
+    Gate-free, vectorization-free direct bitmap generation mode.
+    Writes bitmaps to `args.bmp_dir` (default `./outputs/bmp`) with filename:
+        `{汉字}_{版本}_{时间戳}.{后缀}`
+    """
+    bmp_dir: Path = args.bmp_dir
+    bmp_dir.mkdir(parents=True, exist_ok=True)
+    ext = args.bmp_ext.lstrip(".").lower() or "png"
+    timestamp = time.strftime("%Y%m%d_%H%M%S")
+
+    otf_extractors = _parse_otf_sources(args.otf_src)
+    sn_sc: Optional[SansLightExtractor] = None
+    neural_sampler: Optional[NeuralSDFSamplerV46] = None
+    if args.ckpt is not None:
+        sn_sc = SansLightExtractor(args.noto_sans, language="zh-Hans", weight=args.noto_weight)
+        neural_sampler = NeuralSDFSamplerV46(args.ckpt, ids_map=ids_map)
+
+    ckpt_ver = args.version.strip() if args.version.strip() else (
+        _infer_version_tag(args.ckpt) if args.ckpt is not None else "raw"
+    )
+    use_explicit_ver_for_otf = bool(args.version.strip()) and args.ckpt is None and len(otf_extractors) == 1
+
+    saved = 0
+    skipped = 0
+    for ch in tqdm(target_chars, desc="Direct BMP", mininterval=3.0):
+        wrote_any = False
+
+        if neural_sampler is not None and sn_sc is not None:
+            sc_cmds = sn_sc.get_gid_and_cmds(ch, "zh-Hans")[1]
+            if sc_cmds:
+                sdf = neural_sampler.predict_raw_sdf(
+                    ch, sc_cmds, dw=args.bmp_dw, r_u=args.bmp_ru
+                )
+                gray = _sdf_to_bitmap_u8(
+                    sdf,
+                    trunc_px=neural_sampler.trunc_px,
+                    out_size=args.bmp_size,
+                    binary=args.bmp_binary,
+                )
+                out_path = bmp_dir / f"{ch}_{ckpt_ver}_{timestamp}.{ext}"
+                Image.fromarray(gray, mode="L").save(out_path)
+                saved += 1
+                wrote_any = True
+
+        for src_name, ext_otf in otf_extractors:
+            c_otf = ext_otf.get_cmds(ch)
+            if not c_otf:
+                continue
+            mask = rasterize_cmds(c_otf, canvas_size=args.bmp_size, padding=96.0)
+            gray = np.where(mask, 0, 255).astype(np.uint8)
+            ver = args.version.strip() if use_explicit_ver_for_otf else src_name
+            out_path = bmp_dir / f"{ch}_{ver}_{timestamp}.{ext}"
+            Image.fromarray(gray, mode="L").save(out_path)
+            saved += 1
+            wrote_any = True
+
+        if not wrote_any:
+            skipped += 1
+
+    for _, ext_otf in otf_extractors:
+        ext_otf.close()
+
+    print(
+        f"[Direct-BMP] Done in {time.time() - t0:.1f}s | Saved={saved} | Skipped={skipped} | "
+        f"Dir -> {bmp_dir}",
+        flush=True,
+    )
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="v4.6 Multi-Sample Candidate Selection Pipeline")
+    parser = argparse.ArgumentParser(description="v4.6 Multi-Sample Candidate Selection & Direct BMP Pipeline")
     parser.add_argument("--skip_otf", type=Path, default=ROOT / "FOT-SkipPro-B.OTF")
     parser.add_argument("--noto_sans", type=Path, default=Path(os.environ.get("CNS_NOTO_SANS", "")))
     parser.add_argument("--noto_weight", type=int, default=300)
@@ -140,9 +243,26 @@ def main() -> None:
 
     parser.add_argument("--otf_src", action="append", default=[], help="Candidate OTF as name=path.otf (repeatable)")
     parser.add_argument("--revec_otf", action="store_true", help="Also include v4.6 re-vectorized copies of OTF candidates")
-    parser.add_argument("--ckpt", type=Path, default=None, help="Optional v4.5 or v4.6 checkpoint for neural SDF sampling")
+    parser.add_argument("--ckpt", type=Path, default=None, help="Optional v4.5 or v4.6+ checkpoint for neural SDF sampling")
     parser.add_argument("--mc_samples", type=int, default=3, help="Number of MC-dropout samples per char")
     parser.add_argument("--no_structural_gate", action="store_true", help="Disable StructuralGateV45 wrapper (384px QA only)")
+
+    parser.add_argument("--direct_bmp", "--raw_bmp", dest="direct_bmp", action="store_true",
+                        help="No gate, no vectorization: directly output bitmaps to ./outputs/bmp")
+    parser.add_argument("--bmp_dir", type=Path, default=ROOT / "outputs" / "bmp",
+                        help="Output directory for --direct_bmp mode (default: ./outputs/bmp)")
+    parser.add_argument("--version", type=str, default="",
+                        help="Version tag in bitmap filename (default: inferred from --ckpt / --otf_src)")
+    parser.add_argument("--bmp_ext", type=str, default="png",
+                        help="Bitmap file extension for --direct_bmp mode (e.g. png, bmp)")
+    parser.add_argument("--bmp_size", type=int, default=256,
+                        help="Output bitmap resolution in pixels for --direct_bmp mode (default: 256)")
+    parser.add_argument("--bmp_binary", action="store_true",
+                        help="Threshold SDF at 0 to hard binary bitmap instead of anti-aliased grayscale")
+    parser.add_argument("--bmp_dw", type=float, default=0.0,
+                        help="SDF shift dw for direct neural inference (default: 0.0)")
+    parser.add_argument("--bmp_ru", type=float, default=40.0,
+                        help="Uniform half-width r_u for direct neural inference (default: 40.0)")
 
     parser.add_argument("--out_dir", type=Path, default=ROOT / "outputs" / "v46_select")
     parser.add_argument("--export_pseudo_npz", type=Path, default=None, help="Optional NPZ export for v46_train --extra_npz")
@@ -150,7 +270,8 @@ def main() -> None:
     parser.add_argument("--emit_otf", action="store_true", help="Emit standalone OTF with selected passing glyphs")
     args = parser.parse_args()
 
-    if not str(args.noto_sans) or not args.noto_sans.exists():
+    need_noto = (not args.direct_bmp) or (args.ckpt is not None)
+    if need_noto and (not str(args.noto_sans) or not args.noto_sans.exists()):
         raise SystemExit(f"Provide valid --noto_sans path (or set CNS_NOTO_SANS). Got: {args.noto_sans}")
     if not args.otf_src and args.ckpt is None:
         raise SystemExit("Provide at least one --otf_src or --ckpt candidate source.")
@@ -161,6 +282,10 @@ def main() -> None:
     if args.limit > 0:
         target_chars = target_chars[: args.limit]
     print(f"[v46-Select] Target chars: {len(target_chars)}", flush=True)
+
+    if args.direct_bmp:
+        _run_direct_bmp_mode(args, target_chars, ids_map, t0)
+        return
 
     sn_jp = SansLightExtractor(args.noto_sans, language="ja", weight=args.noto_weight)
     sn_sc = SansLightExtractor(args.noto_sans, language="zh-Hans", weight=args.noto_weight)

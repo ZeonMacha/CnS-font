@@ -159,6 +159,25 @@ python scripts/v3_build_master_bank.py --noto_sans /path/to/NotoSansCJK-VF.ttc
 
 # M4: 输出双独立字库（Missing.otf + SCVariants.otf）并验证全套硬不变量
 python scripts/v3_build_tg8105.py --noto_sans /path/to/NotoSansCJK-VF.ttc
+
+# 从模型 checkpoint 直出抗锯齿 PNG 位图到 ./outputs/bmp
+python scripts/v46_select.py \
+  --direct_bmp \
+  --chars "红级练计认议" \
+  --ckpt checkpoints/v48_zh_sdf_global.pt \
+  --noto_sans /usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc
+
+# 指定版本号、.bmp 后缀、512px 分辨率与硬二值化
+python scripts/v46_select.py \
+  --direct_bmp \
+  --chars "红级练" \
+  --ckpt checkpoints/v48_zh_sdf_global.pt \
+  --version v48 \
+  --bmp_ext bmp \
+  --bmp_size 512 \
+  --bmp_binary \
+  --noto_sans /usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc
+
 ```
 
 ---

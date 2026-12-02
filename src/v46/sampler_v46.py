@@ -206,6 +206,44 @@ class NeuralSDFSamplerV46:
         out[..., dst_y0:dst_y1, dst_x0:dst_x1] = arr[..., src_y0:src_y1, src_x0:src_x1]
         return out
 
+    def predict_raw_sdf(
+        self,
+        ch: str,
+        ref_sc_cmds: List[DrawCmd],
+        *,
+        dw: float = 0.0,
+        r_u: float = 40.0,
+    ) -> np.ndarray:
+        """
+        Single deterministic forward pass returning the raw normalized SDF [-1, 1]
+        (shape [canvas_size, canvas_size]) directly, with no jitter/MC/vectorization.
+        """
+        from src.v45.dataset_v45 import build_deskinned_channels, pack_input_tensor
+        from src.v46.dataset_v46 import build_radical_mask_channel
+
+        sl, dtu, c2, s2 = build_deskinned_channels(
+            ref_sc_cmds, canvas_size=self.canvas_size, padding=96.0, trunc_px=self.trunc_px
+        )
+        x4 = pack_input_tensor(
+            sl,
+            dtu,
+            c2,
+            s2,
+            uniform_half_width_u=r_u,
+            canvas_size=self.canvas_size,
+            padding=96.0,
+            trunc_px=self.trunc_px,
+            sdf_shift=dw,
+        )
+        if self.in_channels >= 5:
+            rmask = build_radical_mask_channel(ch, self.ids_map, self.canvas_size)[None, :, :]
+            x = np.concatenate([x4, rmask], axis=0)
+        else:
+            x = x4
+
+        sdfs, _ = self._run_batch([x], mc_dropout=False)
+        return sdfs[0]
+
     def sample_glyph(
         self,
         ch: str,
