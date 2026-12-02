@@ -163,12 +163,31 @@ def _run_direct_bmp_mode(
     """
     Gate-free, vectorization-free direct bitmap generation mode.
     Writes bitmaps to `args.bmp_dir` (default `./outputs/bmp`) with filename:
-        `{汉字}_{版本}_{时间戳}.{后缀}`
+        `{汉字}_{版本}_{时间戳}.{后缀}` (or `..._s00.{后缀}` when `--bmp_samples > 1`)
     """
     bmp_dir: Path = args.bmp_dir
     bmp_dir.mkdir(parents=True, exist_ok=True)
     ext = args.bmp_ext.lstrip(".").lower() or "png"
     timestamp = time.strftime("%Y%m%d_%H%M%S")
+
+    n_samples = max(1, int(args.bmp_samples))
+    use_mc = bool(args.bmp_mc)
+    use_jitter = bool(args.bmp_jitter)
+    if n_samples > 1 and not use_mc and not use_jitter:
+        use_mc = True
+        print(
+            f"[Direct-BMP] --bmp_samples={n_samples} without --bmp_mc/--bmp_jitter: "
+            "auto-enabling MC-Dropout for sample diversity.",
+            flush=True,
+        )
+
+    rng = np.random.default_rng(args.seed)
+    if args.seed is not None and args.ckpt is not None:
+        import torch
+
+        torch.manual_seed(args.seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(args.seed)
 
     otf_extractors = _parse_otf_sources(args.otf_src)
     sn_sc: Optional[SansLightExtractor] = None
@@ -190,18 +209,27 @@ def _run_direct_bmp_mode(
         if neural_sampler is not None and sn_sc is not None:
             sc_cmds = sn_sc.get_gid_and_cmds(ch, "zh-Hans")[1]
             if sc_cmds:
-                sdf = neural_sampler.predict_raw_sdf(
-                    ch, sc_cmds, dw=args.bmp_dw, r_u=args.bmp_ru
+                sdfs = neural_sampler.predict_raw_sdfs(
+                    ch,
+                    sc_cmds,
+                    dw=args.bmp_dw,
+                    r_u=args.bmp_ru,
+                    num_samples=n_samples,
+                    mc_dropout=use_mc,
+                    jitter=use_jitter,
+                    rng=rng,
                 )
-                gray = _sdf_to_bitmap_u8(
-                    sdf,
-                    trunc_px=neural_sampler.trunc_px,
-                    out_size=args.bmp_size,
-                    binary=args.bmp_binary,
-                )
-                out_path = bmp_dir / f"{ch}_{ckpt_ver}_{timestamp}.{ext}"
-                Image.fromarray(gray, mode="L").save(out_path)
-                saved += 1
+                for s_idx, sdf in enumerate(sdfs):
+                    gray = _sdf_to_bitmap_u8(
+                        sdf,
+                        trunc_px=neural_sampler.trunc_px,
+                        out_size=args.bmp_size,
+                        binary=args.bmp_binary,
+                    )
+                    suffix = f"_s{s_idx:02d}" if n_samples > 1 else ""
+                    out_path = bmp_dir / f"{ch}_{ckpt_ver}_{timestamp}{suffix}.{ext}"
+                    Image.fromarray(gray, mode="L").save(out_path)
+                    saved += 1
                 wrote_any = True
 
         for src_name, ext_otf in otf_extractors:
@@ -224,7 +252,7 @@ def _run_direct_bmp_mode(
 
     print(
         f"[Direct-BMP] Done in {time.time() - t0:.1f}s | Saved={saved} | Skipped={skipped} | "
-        f"Dir -> {bmp_dir}",
+        f"MC={use_mc} Jitter={use_jitter} Samples={n_samples} Seed={args.seed} | Dir -> {bmp_dir}",
         flush=True,
     )
 
@@ -263,6 +291,14 @@ def main() -> None:
                         help="SDF shift dw for direct neural inference (default: 0.0)")
     parser.add_argument("--bmp_ru", type=float, default=40.0,
                         help="Uniform half-width r_u for direct neural inference (default: 40.0)")
+    parser.add_argument("--bmp_mc", action="store_true",
+                        help="Enable MC-Dropout in --direct_bmp mode for stochastic variants")
+    parser.add_argument("--bmp_samples", type=int, default=1,
+                        help="Number of bitmap samples per character in --direct_bmp mode (default: 1)")
+    parser.add_argument("--bmp_jitter", action="store_true",
+                        help="Also add random (dw, r_u) perturbation per sample in --direct_bmp mode")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="Optional random seed for --bmp_mc / --bmp_jitter (default: random)")
 
     parser.add_argument("--out_dir", type=Path, default=ROOT / "outputs" / "v46_select")
     parser.add_argument("--export_pseudo_npz", type=Path, default=None, help="Optional NPZ export for v46_train --extra_npz")

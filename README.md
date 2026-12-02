@@ -167,9 +167,9 @@ python scripts/v46_select.py \
   --ckpt checkpoints/v48_zh_sdf_global.pt \
   --noto_sans /usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc
 
-# 指定版本号、.bmp 后缀、512px 分辨率与硬二值化
+# 指定版本号、.bmp 后缀、512px 分辨率与硬二值化 单次每个字出 5 张，叠加 MC-Dropout + (dw, r_u) 扰动
 python scripts/v46_select.py \
-  --direct_bmp \
+  --direct_bmp --direct_bmp --bmp_mc --bmp_jitter --bmp_samples 5
   --chars "红级练" \
   --ckpt checkpoints/v48_zh_sdf_global.pt \
   --version v48 \

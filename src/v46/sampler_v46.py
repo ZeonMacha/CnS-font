@@ -206,6 +206,65 @@ class NeuralSDFSamplerV46:
         out[..., dst_y0:dst_y1, dst_x0:dst_x1] = arr[..., src_y0:src_y1, src_x0:src_x1]
         return out
 
+    def predict_raw_sdfs(
+        self,
+        ch: str,
+        ref_sc_cmds: List[DrawCmd],
+        *,
+        dw: float = 0.0,
+        r_u: float = 40.0,
+        num_samples: int = 1,
+        mc_dropout: bool = False,
+        jitter: bool = False,
+        rng: Optional[np.random.Generator] = None,
+    ) -> List[np.ndarray]:
+        """
+        Batched raw normalized SDF [-1, 1] inference (no vectorization, no gate).
+        Supports stochastic MC-Dropout and optional random (dw, r_u) jitter.
+        """
+        from src.v45.dataset_v45 import build_deskinned_channels, pack_input_tensor
+        from src.v46.dataset_v46 import build_radical_mask_channel
+
+        n = max(1, int(num_samples))
+        sl, dtu, c2, s2 = build_deskinned_channels(
+            ref_sc_cmds, canvas_size=self.canvas_size, padding=96.0, trunc_px=self.trunc_px
+        )
+        rmask = (
+            build_radical_mask_channel(ch, self.ids_map, self.canvas_size)[None, :, :]
+            if self.in_channels >= 5
+            else None
+        )
+
+        def _pack(dw_i: float, ru_i: float) -> np.ndarray:
+            x4 = pack_input_tensor(
+                sl,
+                dtu,
+                c2,
+                s2,
+                uniform_half_width_u=ru_i,
+                canvas_size=self.canvas_size,
+                padding=96.0,
+                trunc_px=self.trunc_px,
+                sdf_shift=dw_i,
+            )
+            return np.concatenate([x4, rmask], axis=0) if rmask is not None else x4
+
+        if jitter:
+            g = rng if rng is not None else np.random.default_rng()
+            xs = [
+                _pack(
+                    dw + float(g.uniform(-0.03, 0.03)),
+                    r_u + float(g.uniform(-2.5, 2.5)),
+                )
+                for _ in range(n)
+            ]
+        else:
+            x0 = _pack(dw, r_u)
+            xs = [x0 for _ in range(n)]
+
+        sdfs, _ = self._run_batch(xs, mc_dropout=mc_dropout)
+        return sdfs
+
     def predict_raw_sdf(
         self,
         ch: str,
@@ -213,36 +272,21 @@ class NeuralSDFSamplerV46:
         *,
         dw: float = 0.0,
         r_u: float = 40.0,
+        mc_dropout: bool = False,
     ) -> np.ndarray:
         """
-        Single deterministic forward pass returning the raw normalized SDF [-1, 1]
-        (shape [canvas_size, canvas_size]) directly, with no jitter/MC/vectorization.
+        Single forward pass returning the raw normalized SDF [-1, 1]
+        (shape [canvas_size, canvas_size]) directly, with no vectorization.
         """
-        from src.v45.dataset_v45 import build_deskinned_channels, pack_input_tensor
-        from src.v46.dataset_v46 import build_radical_mask_channel
-
-        sl, dtu, c2, s2 = build_deskinned_channels(
-            ref_sc_cmds, canvas_size=self.canvas_size, padding=96.0, trunc_px=self.trunc_px
-        )
-        x4 = pack_input_tensor(
-            sl,
-            dtu,
-            c2,
-            s2,
-            uniform_half_width_u=r_u,
-            canvas_size=self.canvas_size,
-            padding=96.0,
-            trunc_px=self.trunc_px,
-            sdf_shift=dw,
-        )
-        if self.in_channels >= 5:
-            rmask = build_radical_mask_channel(ch, self.ids_map, self.canvas_size)[None, :, :]
-            x = np.concatenate([x4, rmask], axis=0)
-        else:
-            x = x4
-
-        sdfs, _ = self._run_batch([x], mc_dropout=False)
-        return sdfs[0]
+        return self.predict_raw_sdfs(
+            ch,
+            ref_sc_cmds,
+            dw=dw,
+            r_u=r_u,
+            num_samples=1,
+            mc_dropout=mc_dropout,
+            jitter=False,
+        )[0]
 
     def sample_glyph(
         self,
