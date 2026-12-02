@@ -17,11 +17,13 @@ TG-8105 build script works unchanged.
 
 from __future__ import annotations
 
+import multiprocessing as mp
 import os
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+import cv2
 import numpy as np
 import torch
 
@@ -30,9 +32,94 @@ from src.v2.hb_outlines import BBox, DrawCmd
 from src.v3.structural_gate import StructuralGateV3
 from src.v45.dataset_v45 import build_deskinned_channels, pack_input_tensor
 from src.v46.dataset_v46 import build_radical_mask_channel
-from src.v46.glyph_qa_v46 import GlyphQAGateV46, repair_phantom_islands_v46
+from src.v46.glyph_qa_v46 import (
+    GlyphQAGateV46,
+    QAConfig,
+    evaluate_qa_cpu_parts_v46,
+    repair_phantom_islands_v46,
+)
 from src.v46.model_v46 import GlobalGlyphTransformerV46
 from src.v46.vectorize_v46 import VecParams, sdf_to_cmds_v46
+
+
+def _init_cpu_worker() -> None:
+    """Keep per-worker OpenCV/OMP single-threaded to avoid oversubscription across processes."""
+    try:
+        cv2.setNumThreads(1)
+    except Exception:
+        pass
+
+
+def _build_static_channels_worker(
+    args: Tuple[str, List[DrawCmd], int, float, bool, str],
+) -> Tuple[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
+    ch, cmds, canvas_size, trunc_px, use_radical_mask, ids_seq = args
+    sl, dtu, c2, s2 = build_deskinned_channels(
+        cmds, canvas_size=canvas_size, padding=96.0, trunc_px=trunc_px,
+    )
+    rmask = build_radical_mask_channel(ch, {ch: ids_seq} if ids_seq else {}, canvas_size) if use_radical_mask else None
+    return ch, sl, dtu, c2, s2, rmask
+
+
+def _vectorize_and_qa_worker(
+    args: Tuple[str, np.ndarray, List[DrawCmd], VecParams, Optional[QAConfig], Optional[List[BBox]]],
+) -> Tuple[str, List[DrawCmd], dict, Optional[tuple]]:
+    ch, sdf_arr, sc_c, vec_params, qa_cfg, ex_boxes = args
+    raw_cmds, stats = sdf_to_cmds_v46(sdf_arr, vec_params)
+    if not raw_cmds:
+        empty_st = {
+            "snapped_segs": 0,
+            "line_segs": 0,
+            "curved_segs": 0,
+            "reverted_contours": 0,
+            "dropped_speckles": 0,
+            "repaired_phantoms": 0,
+            "extra_large_strokes": 0,
+            "v46_contours": 0,
+            "v46_max_dev_u": 0.0,
+            "v46_p95_dev_u": 0.0,
+        }
+        return ch, [], empty_st, None
+
+    dropped_vec = int(stats.get("dropped_specks", 0)) + int(stats.get("dropped_pinholes", 0))
+    opt_st = {
+        "snapped_segs": int(stats.get("axis_snapped", 0)),
+        "line_segs": int(stats.get("lines", 0)),
+        "curved_segs": int(stats.get("curves", 0)),
+        "reverted_contours": int(stats.get("refits", 0)),
+        "dropped_speckles": dropped_vec,
+        "repaired_phantoms": 0,
+        "extra_large_strokes": 0,
+        "v46_contours": int(stats.get("contours", 0)),
+        "v46_max_dev_u": float(stats.get("max_dev_u", 0.0)),
+        "v46_p95_dev_u": float(stats.get("p95_dev_u", 0.0)),
+    }
+
+    if qa_cfg is not None:
+        dev_hint = (opt_st["v46_max_dev_u"], opt_st["v46_p95_dev_u"])
+        qa_parts = evaluate_qa_cpu_parts_v46(
+            raw_cmds,
+            sc_c,
+            qa_cfg,
+            sdf_2d=sdf_arr,
+            exempt_boxes=ex_boxes,
+            repair_phantoms=True,
+            precomputed_sdf_dev=dev_hint,
+        )
+        return ch, raw_cmds, opt_st, qa_parts
+
+    clean_cmds, n_rep, n_extra = repair_phantom_islands_v46(raw_cmds, sc_c)
+    opt_st["dropped_speckles"] = dropped_vec + int(n_rep)
+    opt_st["repaired_phantoms"] = int(n_rep)
+    opt_st["extra_large_strokes"] = int(n_extra)
+    return ch, clean_cmds, opt_st, None
+
+
+def _get_mp_context():
+    methods = mp.get_all_start_methods()
+    if "forkserver" in methods:
+        return mp.get_context("forkserver")
+    return mp.get_context("spawn")
 
 
 class ZHSDFSynthesizerV46:
@@ -185,6 +272,46 @@ class ZHSDFSynthesizerV46:
             "v46_p95_dev_u": float(stats.get("p95_dev_u", 0.0)),
         }
 
+    def _predict_sdf_from_cache(
+        self,
+        chars: List[str],
+        static_cache: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]],
+        dw: float = 0.0,
+        r_u: float = 40.0,
+        batch_size: int = 16,
+    ) -> List[np.ndarray]:
+        """Fast GPU inference reusing precomputed deskinned channels & radical masks."""
+        if not chars:
+            return []
+        out: List[np.ndarray] = []
+        amp_dtype = torch.bfloat16 if (self.device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
+        with torch.no_grad():
+            for st in range(0, len(chars), batch_size):
+                sub_chars = chars[st : st + batch_size]
+                tensors = []
+                for ch in sub_chars:
+                    sl, dtu, c2, s2, rmask = static_cache[ch]
+                    x4 = pack_input_tensor(
+                        sl, dtu, c2, s2,
+                        uniform_half_width_u=r_u,
+                        canvas_size=self.canvas_size,
+                        padding=96.0,
+                        trunc_px=self.trunc_px,
+                        sdf_shift=dw,
+                    )
+                    if self.use_radical_mask and rmask is not None:
+                        x5 = np.concatenate([x4, rmask[None, :, :]], axis=0)
+                    else:
+                        x5 = x4
+                    tensors.append(x5)
+                xt = torch.from_numpy(np.stack(tensors, axis=0)).to(self.device, non_blocking=True)
+                with torch.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=self.device.type == "cuda"):
+                    pred_t, _ = self.model(xt, return_uncertainty=False)
+                pred_np = pred_t[:, 0].float().cpu().numpy()
+                for i in range(len(sub_chars)):
+                    out.append(pred_np[i])
+        return out
+
     def synthesize_with_gate_retries(
         self,
         chars: List[str],
@@ -212,67 +339,108 @@ class ZHSDFSynthesizerV46:
             else:
                 last_diag[ch] = {"passed": False, "reasons": ["no_sc_ref"]}
 
+        if not remaining:
+            return accepted, last_diag
+
+        ids_map = ids_map or {}
         attempts = [(0.0, 40.0), (-0.04, 43.0), (0.05, 37.0)]
-        workers = min(4, max(2, os.cpu_count() or 4))
+        cpu_n = os.cpu_count() or 4
+        workers = min(12, max(1, cpu_n - 2)) if cpu_n >= 4 else max(1, cpu_n)
+        use_mp = workers > 1 and len(remaining) >= 4
+        qa_cfg = qa_gate.cfg if qa_gate is not None else None
 
-        for att_idx, (dw, r_u) in enumerate(attempts):
-            if not remaining:
-                break
-            preds = self.predict_sdf_batch(
-                [ref_cmds_map[c] for c in remaining],
-                chars=remaining,
-                ids_map=ids_map,
-                dw=dw,
-                r_u=r_u,
-                batch_size=batch_size,
-            )
+        static_cache: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]] = {}
 
-            def _eval_one(item: Tuple[str, np.ndarray]) -> Tuple[str, bool, List[DrawCmd], dict]:
-                ch, sdf_arr = item
-                sc_c = ref_cmds_map[ch]
-                ex_boxes = (exempt_boxes_map or {}).get(ch) or None
-                if qa_gate is not None:
-                    # QA gate performs phantom repair + StructuralGateV45 + 384px detail checks in one pass
-                    raw_cmds, _, opt_st = self.vectorize_and_constrain(
-                        sdf_arr, sc_c, upsample_factor=upsample_factor, repair_phantoms=False
-                    )
-                    qa_res = qa_gate.evaluate(
-                        raw_cmds,
-                        ch,
-                        sc_c,
-                        sdf_2d=sdf_arr,
-                        exempt_boxes=ex_boxes,
-                        check_jp_diff=check_jp_diff,
-                        repair_phantoms=True,
-                    )
-                    opt_st["repaired_phantoms"] = int(qa_res.repaired_phantoms)
-                    opt_st["dropped_speckles"] = int(opt_st["dropped_speckles"]) + int(qa_res.repaired_phantoms)
-                    diag = {
-                        **qa_res.metrics,
-                        **opt_st,
-                        "passed": qa_res.passed,
-                        "qa_score": qa_res.score,
-                        "reasons": qa_res.hard_reasons,
-                        "attempt": att_idx,
-                    }
-                    return ch, qa_res.passed, qa_res.repaired_cmds, diag
-
-                clean_cmds, _, opt_st = self.vectorize_and_constrain(
-                    sdf_arr, sc_c, upsample_factor=upsample_factor, repair_phantoms=True
+        def _process_worker_result(
+            ch: str,
+            cmds_out: List[DrawCmd],
+            opt_st: dict,
+            qa_parts: Optional[tuple],
+            sdf_arr: np.ndarray,
+            att_idx: int,
+        ) -> Tuple[bool, List[DrawCmd], dict]:
+            sc_c = ref_cmds_map[ch]
+            ex_boxes = (exempt_boxes_map or {}).get(ch) or None
+            if qa_gate is not None:
+                qa_res = qa_gate.evaluate(
+                    cmds_out,
+                    ch,
+                    sc_c,
+                    sdf_2d=sdf_arr,
+                    exempt_boxes=ex_boxes,
+                    check_jp_diff=check_jp_diff,
+                    repair_phantoms=True,
+                    precomputed_parts=qa_parts,
                 )
-                if int(opt_st.get("extra_large_strokes", 0)) > 0:
-                    return ch, False, clean_cmds, {
-                        "passed": False,
-                        "reasons": [f"extra_stroke={opt_st['extra_large_strokes']}"],
-                        **opt_st,
-                        "attempt": att_idx,
-                    }
-                ok, gm = gate.check(clean_cmds, ch, exempt_boxes=ex_boxes, check_jp_diff=check_jp_diff)
-                return ch, ok, clean_cmds, {**gm, **opt_st, "attempt": att_idx}
+                opt_st["repaired_phantoms"] = int(qa_res.repaired_phantoms)
+                opt_st["dropped_speckles"] = int(opt_st["dropped_speckles"]) + int(qa_res.repaired_phantoms)
+                diag = {
+                    **qa_res.metrics,
+                    **opt_st,
+                    "passed": qa_res.passed,
+                    "qa_score": qa_res.score,
+                    "reasons": qa_res.hard_reasons,
+                    "attempt": att_idx,
+                }
+                return qa_res.passed, qa_res.repaired_cmds, diag
 
-            next_remaining: List[str] = []
-            with ThreadPoolExecutor(max_workers=workers) as ex:
-                for ch, ok, cmds, meta in ex.map(_eval_one, zip(remaining, preds)):
+            if int(opt_st.get("extra_large_strokes", 0)) > 0:
+                return False, cmds_out, {
+                    "passed": False,
+                    "reasons": [f"extra_stroke={opt_st['extra_large_strokes']}"],
+                    **opt_st,
+                    "attempt": att_idx,
+                }
+            ok, gm = gate.check(cmds_out, ch, exempt_boxes=ex_boxes, check_jp_diff=check_jp_diff)
+            return ok, cmds_out, {**gm, **opt_st, "attempt": att_idx}
+
+        def _run_all(ex: Optional[ProcessPoolExecutor]) -> None:
+            nonlocal remaining
+            # 1. Precompute static input channels once (reused across all retry attempts)
+            prep_tasks = [
+                (ch, ref_cmds_map[ch], self.canvas_size, self.trunc_px, self.use_radical_mask, ids_map.get(ch, ""))
+                for ch in remaining
+            ]
+            if ex is not None:
+                chunk_sz = max(1, min(16, len(prep_tasks) // (workers * 2) or 1))
+                for ch, sl, dtu, c2, s2, rmask in ex.map(_build_static_channels_worker, prep_tasks, chunksize=chunk_sz):
+                    static_cache[ch] = (sl, dtu, c2, s2, rmask)
+            else:
+                for t in prep_tasks:
+                    ch, sl, dtu, c2, s2, rmask = _build_static_channels_worker(t)
+                    static_cache[ch] = (sl, dtu, c2, s2, rmask)
+
+            # 2. Retry attempts with cached channels + multiprocess vectorization/QA
+            for att_idx, (dw, r_u) in enumerate(attempts):
+                if not remaining:
+                    break
+                preds = self._predict_sdf_from_cache(
+                    remaining, static_cache, dw=dw, r_u=r_u, batch_size=batch_size,
+                )
+                sdf_by_ch = dict(zip(remaining, preds))
+                vec_tasks = [
+                    (
+                        ch,
+                        sdf_arr,
+                        ref_cmds_map[ch],
+                        self.vec_params,
+                        qa_cfg,
+                        (exempt_boxes_map or {}).get(ch) or None,
+                    )
+                    for ch, sdf_arr in zip(remaining, preds)
+                ]
+
+                next_remaining: List[str] = []
+                if ex is not None and len(vec_tasks) >= 4:
+                    chunk_sz = max(1, min(8, len(vec_tasks) // (workers * 2) or 1))
+                    results_iter = ex.map(_vectorize_and_qa_worker, vec_tasks, chunksize=chunk_sz)
+                else:
+                    results_iter = (_vectorize_and_qa_worker(t) for t in vec_tasks)
+
+                for ch, cmds_out, opt_st, qa_parts in results_iter:
+                    ok, cmds, meta = _process_worker_result(
+                        ch, cmds_out, opt_st, qa_parts, sdf_by_ch[ch], att_idx,
+                    )
                     if ok:
                         accepted[ch] = (cmds, f"Tier3_GlobalSDF_v46(att={att_idx})", meta)
                         last_diag.pop(ch, None)
@@ -283,6 +451,16 @@ class ZHSDFSynthesizerV46:
                         if prev_diag is None or float(meta.get("qa_score", -999.0)) >= float(prev_diag.get("qa_score", -999.0)):
                             last_diag[ch] = meta
                         next_remaining.append(ch)
-            remaining = next_remaining
+                remaining = next_remaining
+
+        if use_mp:
+            with ProcessPoolExecutor(
+                max_workers=workers,
+                mp_context=_get_mp_context(),
+                initializer=_init_cpu_worker,
+            ) as ex:
+                _run_all(ex)
+        else:
+            _run_all(None)
 
         return accepted, last_diag

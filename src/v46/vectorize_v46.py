@@ -32,8 +32,9 @@ import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
+import cv2
 import numpy as np
-from scipy.ndimage import gaussian_filter, zoom
+from numpy.lib.stride_tricks import sliding_window_view
 from scipy.spatial import cKDTree
 from skimage.measure import find_contours
 
@@ -155,25 +156,34 @@ def _detect_corners(p: np.ndarray, prm: VecParams) -> List[int]:
 def _taubin_open(seg: np.ndarray, iters: int, lam: float = 0.5, mu: float = -0.52, half_win: int = 3) -> np.ndarray:
     """Multi-hop (6u at step_u=2u) Taubin low-pass filter on open sections with pinned endpoints.
 
-    A 1-hop stencil at 2u only attenuates wavelengths < 26u (already removed by pre_sigma_px) and
-    leaves 25-60u SDF iso-line ripples untouched. A 3-hop (6u) symmetric window shifts the cutoff
-    to ~65u while keeping zero shrinkage (lam + mu < 0) on genuine stroke arcs (R >= 150u).
+    Vectorized NumPy implementation (mathematically identical to the per-point loop).
     """
     n = len(seg)
     if n < 5 or iters <= 0:
         return seg
     p = seg.astype(np.float64, copy=True)
     m = max(1, int(half_win))
+    # Interior slice [m : n - m] uses full symmetric half-window m; boundary points use r = min(m, i, n-1-i)
+    has_interior = n > 2 * m
+    b_left = min(m, n - 1)
+    b_right_start = max(b_left, n - m)
+    inv_2m = 1.0 / (2.0 * m)
     for _ in range(iters):
         for w in (lam, mu):
             q = p.copy()
-            for i in range(1, n - 1):
+            if has_interior:
+                acc = np.zeros((n - 2 * m, 2), dtype=np.float64)
+                for k in range(1, m + 1):
+                    acc += q[m - k : n - m - k] + q[m + k : n - m + k]
+                p[m : n - m] = q[m : n - m] + w * (acc * inv_2m - q[m : n - m])
+            for i in range(1, b_left):
                 r = min(m, i, n - 1 - i)
-                acc = np.zeros(2, dtype=np.float64)
-                for k in range(1, r + 1):
-                    acc += q[i - k] + q[i + k]
-                lap = acc / (2.0 * r) - q[i]
-                p[i] = q[i] + w * lap
+                acc_pt = q[i - r : i].sum(axis=0) + q[i + 1 : i + r + 1].sum(axis=0)
+                p[i] = q[i] + w * (acc_pt / (2.0 * r) - q[i])
+            for i in range(b_right_start, n - 1):
+                r = min(m, i, n - 1 - i)
+                acc_pt = q[i - r : i].sum(axis=0) + q[i + 1 : i + r + 1].sum(axis=0)
+                p[i] = q[i] + w * (acc_pt / (2.0 * r) - q[i])
     return p
 
 
@@ -195,13 +205,18 @@ def _taubin_closed(p: np.ndarray, iters: int, lam: float = 0.5, mu: float = -0.5
 
 
 def _line_dev(seg: np.ndarray) -> float:
-    p0, p1 = seg[0], seg[-1]
-    v = p1 - p0
-    L = float(np.linalg.norm(v))
+    x0 = float(seg[0, 0])
+    y0 = float(seg[0, 1])
+    vx = float(seg[-1, 0]) - x0
+    vy = float(seg[-1, 1]) - y0
+    L = math.hypot(vx, vy)
     if L < 1e-6:
-        return float(np.linalg.norm(seg - p0, axis=1).max())
-    u = v / L
-    d = (seg - p0) @ np.array([-u[1], u[0]])
+        dx = seg[:, 0] - x0
+        dy = seg[:, 1] - y0
+        return float(np.sqrt(dx * dx + dy * dy).max())
+    nx = -vy / L
+    ny = vx / L
+    d = (seg[:, 0] - x0) * nx + (seg[:, 1] - y0) * ny
     return float(np.abs(d).max())
 
 
@@ -341,10 +356,36 @@ def _straight_runs(seg: np.ndarray, prm: VecParams) -> List[Tuple[int, int]]:
     m = max(2, int(round(10.0 / prm.step_u)))
     if n < 2 * m + 2:
         return []
-    flag = np.zeros(n, dtype=bool)
-    for i in range(m, n - m):
-        if _line_dev(seg[i - m : i + m + 1]) <= 0.45:
-            flag[i - m : i + m + 1] = True
+    # Vectorized sliding-window line deviation for all windows [i-m : i+m+1], i in [m, n-m)
+    win_len = 2 * m + 1
+    # sliding_window_view on (n, 2) with axis=0 gives shape (n - win_len + 1, 2, win_len)
+    W = sliding_window_view(seg, win_len, axis=0)  # (K, 2, win_len)
+    wx = W[:, 0, :]  # (K, win_len)
+    wy = W[:, 1, :]  # (K, win_len)
+    x0 = wx[:, 0]
+    y0 = wy[:, 0]
+    vx = wx[:, -1] - x0
+    vy = wy[:, -1] - y0
+    L_win = np.hypot(vx, vy)
+    safe_L = np.where(L_win >= 1e-6, L_win, 1.0)
+    nx = -vy / safe_L
+    ny = vx / safe_L
+    dx = wx - x0[:, None]
+    dy = wy - y0[:, None]
+    perp_dev = np.abs(dx * nx[:, None] + dy * ny[:, None]).max(axis=1)
+    if np.any(L_win < 1e-6):
+        deg_mask = L_win < 1e-6
+        perp_dev[deg_mask] = np.hypot(dx[deg_mask], dy[deg_mask]).max(axis=1)
+
+    good = np.flatnonzero(perp_dev <= 0.45)
+    if len(good) == 0:
+        return []
+    # Mark [g : g + win_len] via prefix-sum difference array
+    diff = np.zeros(n + 1, dtype=np.int32)
+    np.add.at(diff, good, 1)
+    np.add.at(diff, good + win_len, -1)
+    flag = np.cumsum(diff[:-1]) > 0
+
     runs: List[Tuple[int, int]] = []
     i = 0
     while i < n:
@@ -356,21 +397,27 @@ def _straight_runs(seg: np.ndarray, prm: VecParams) -> List[Tuple[int, int]]:
             j += 1
         # shrink until the whole run is straight within tolerance
         a, b = i, j
+        cur_dev = _line_dev(seg[a : b + 1])
         while b - a >= 2:
-            L = float(np.linalg.norm(seg[b] - seg[a]))
-            if _line_dev(seg[a : b + 1]) <= prm.line_tol_u + 0.003 * L:
+            L = math.hypot(float(seg[b, 0] - seg[a, 0]), float(seg[b, 1] - seg[a, 1]))
+            if cur_dev <= prm.line_tol_u + 0.003 * L:
                 break
-            # drop the worse end
-            if _line_dev(seg[a + 1 : b + 1]) < _line_dev(seg[a:b]):
+            # drop the worse end (reuse computed dev for next iteration)
+            dev_l = _line_dev(seg[a + 1 : b + 1])
+            dev_r = _line_dev(seg[a:b])
+            if dev_l < dev_r:
                 a += 1
+                cur_dev = dev_l
             else:
                 b -= 1
-        v = seg[b] - seg[a]
-        L = float(np.linalg.norm(v))
+                cur_dev = dev_r
+        vx_f = float(seg[b, 0] - seg[a, 0])
+        vy_f = float(seg[b, 1] - seg[a, 1])
+        L = math.hypot(vx_f, vy_f)
         if L > 1e-6:
-            ang = math.degrees(math.atan2(abs(v[1]), abs(v[0])))
+            ang = math.degrees(math.atan2(abs(vy_f), abs(vx_f)))
             near_axis = ang <= prm.axis_run_deg or ang >= 90.0 - prm.axis_run_deg
-            very_straight = L >= prm.diag_line_min_len_u and _line_dev(seg[a : b + 1]) <= 0.6 + 0.002 * L
+            very_straight = L >= prm.diag_line_min_len_u and cur_dev <= 0.6 + 0.002 * L
             if (near_axis and L >= prm.line_min_len_u) or very_straight:
                 runs.append((a, b))
         i = j + 1
@@ -737,11 +784,11 @@ def sdf_iso_contours_upem(sdf: np.ndarray, prm: VecParams) -> List[np.ndarray]:
         s[:, :bc] = -1.0
         s[:, -bc:] = -1.0
     if prm.pre_sigma_px > 0:
-        s = gaussian_filter(s, prm.pre_sigma_px, mode="nearest")
+        s = cv2.GaussianBlur(s, (0, 0), sigmaX=float(prm.pre_sigma_px), borderType=cv2.BORDER_REPLICATE)
     up = max(1, int(prm.upsample))
     n_in = s.shape[0]
     if up > 1:
-        s = zoom(s, up, order=3)
+        s = cv2.resize(s, (s.shape[1] * up, s.shape[0] * up), interpolation=cv2.INTER_CUBIC)
     n_out = s.shape[0]
     pad = 2
     sp = np.pad(s, pad, mode="constant", constant_values=-1.0)
@@ -751,9 +798,13 @@ def sdf_iso_contours_upem(sdf: np.ndarray, prm: VecParams) -> List[np.ndarray]:
             continue
         r = rc[:, 0] - pad
         c = rc[:, 1] - pad
-        f = (n_in - 1) / float(n_out - 1) if up > 1 else 1.0
-        px = c * f + 0.25  # +0.25 px: 2x2-mean target raster centre offset (dataset construction)
-        py = r * f + 0.25
+        if up > 1:
+            # cv2.resize pixel-center mapping: src = (dst + 0.5) / up - 0.5, plus +0.25px target raster centre offset
+            px = (c + 0.5) / float(up) - 0.25
+            py = (r + 0.5) / float(up) - 0.25
+        else:
+            px = c + 0.25
+            py = r + 0.25
         x = px * UPX - PAD_U
         y = (ASC + PAD_U) - py * UPX
         pts = np.stack([x, y], axis=1)
@@ -881,47 +932,58 @@ def sdf_to_cmds_v46(sdf: np.ndarray, prm: Optional[VecParams] = None) -> Tuple[L
 def cmds_to_polylines(cmds: Sequence[DrawCmd], step: float = 1.5) -> List[np.ndarray]:
     """Flatten DrawCmds into closed polylines (UPEM), explicitly sampling implicit closePath segments."""
     polys: List[np.ndarray] = []
-    cur: List[Tuple[float, float]] = []
+    chunks: List[np.ndarray] = []
     pos = (0.0, 0.0)
     start = (0.0, 0.0)
+
+    def _flush() -> None:
+        nonlocal chunks
+        if chunks:
+            arr = np.vstack(chunks)
+            if len(arr) >= 3:
+                polys.append(arr)
+            chunks = []
+
     for op, cp in cmds:
         if op == "moveTo":
-            if len(cur) >= 3:
-                polys.append(np.array(cur))
-            cur = [tuple(cp[0])]
-            pos = cp[0]
-            start = cp[0]
+            _flush()
+            p0 = cp[0]
+            chunks = [np.array([[float(p0[0]), float(p0[1])]], dtype=np.float64)]
+            pos = p0
+            start = p0
         elif op == "lineTo":
-            p0 = np.array(pos); p1 = np.array(cp[0])
-            k = max(1, int(np.linalg.norm(p1 - p0) / step))
-            for t in np.linspace(0, 1, k + 1)[1:]:
-                q = p0 + t * (p1 - p0)
-                cur.append((float(q[0]), float(q[1])))
-            pos = cp[0]
+            p1 = cp[0]
+            dx, dy = float(p1[0]) - float(pos[0]), float(p1[1]) - float(pos[1])
+            k = max(1, int(math.hypot(dx, dy) / step))
+            t = np.linspace(0.0, 1.0, k + 1)[1:, None]
+            chunks.append(np.array([float(pos[0]), float(pos[1])], dtype=np.float64) + t * np.array([dx, dy], dtype=np.float64))
+            pos = p1
         elif op == "curveTo":
-            p0, c1, c2, p3 = (np.array(x, dtype=np.float64) for x in (pos, cp[0], cp[1], cp[2]))
-            L = np.linalg.norm(c1 - p0) + np.linalg.norm(c2 - c1) + np.linalg.norm(p3 - c2)
+            p0 = np.array(pos, dtype=np.float64)
+            c1 = np.array(cp[0], dtype=np.float64)
+            c2 = np.array(cp[1], dtype=np.float64)
+            p3 = np.array(cp[2], dtype=np.float64)
+            L = (
+                math.hypot(c1[0] - p0[0], c1[1] - p0[1])
+                + math.hypot(c2[0] - c1[0], c2[1] - c1[1])
+                + math.hypot(p3[0] - c2[0], p3[1] - c2[1])
+            )
             k = max(3, int(L / step))
-            for q in _bez(p0, c1, c2, p3, np.linspace(0, 1, k + 1)[1:]):
-                cur.append((float(q[0]), float(q[1])))
+            chunks.append(_bez(p0, c1, c2, p3, np.linspace(0.0, 1.0, k + 1)[1:]))
             pos = cp[2]
         elif op == "closePath":
-            p0 = np.array(pos); p1 = np.array(start)
-            dist_close = float(np.linalg.norm(p1 - p0))
+            dx, dy = float(start[0]) - float(pos[0]), float(start[1]) - float(pos[1])
+            dist_close = math.hypot(dx, dy)
             if dist_close > 1e-6:
                 k = max(1, int(dist_close / step))
-                for t in np.linspace(0, 1, k + 1)[1:]:
-                    q = p0 + t * (p1 - p0)
-                    cur.append((float(q[0]), float(q[1])))
+                t = np.linspace(0.0, 1.0, k + 1)[1:, None]
+                chunks.append(np.array([float(pos[0]), float(pos[1])], dtype=np.float64) + t * np.array([dx, dy], dtype=np.float64))
             pos = start
-            if len(cur) >= 3:
-                polys.append(np.array(cur))
-            cur = []
-    if len(cur) >= 3:
-        polys.append(np.array(cur))
+            _flush()
+    _flush()
     out = []
     for p in polys:
-        if np.linalg.norm(p[0] - p[-1]) < 1e-6:
+        if math.hypot(float(p[0, 0] - p[-1, 0]), float(p[0, 1] - p[-1, 1])) < 1e-6:
             p = p[:-1]
         out.append(p)
     return out

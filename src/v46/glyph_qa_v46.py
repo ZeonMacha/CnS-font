@@ -27,9 +27,13 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 from fontTools.misc.transform import Transform
-from scipy.ndimage import distance_transform_edt as edt
 from scipy.spatial import cKDTree
 from skimage.morphology import skeletonize
+
+
+def _edt_u8(mask_bool: np.ndarray) -> np.ndarray:
+    """Fast Euclidean distance transform via OpenCV (L2, DIST_MASK_PRECISE, releases GIL)."""
+    return cv2.distanceTransform(mask_bool.astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
 
 from src.v2.component_bank import cmds_to_islands, transform_cmds
 from src.v2.hb_outlines import BBox, DrawCmd, cmds_to_bbox, rasterize_cmds
@@ -168,21 +172,32 @@ def _extract_holes(mask_u8: np.ndarray, upx: float, min_rad_u: float) -> List[Tu
     """Return list of `(hole_mask_bool, inscribed_radius_u, (cy, cx))` for interior holes."""
     h, w = mask_u8.shape
     inv = (mask_u8 == 0).astype(np.uint8)
-    n_cc, labels = cv2.connectedComponents(inv, connectivity=4)
+    n_cc, labels, stats, centroids = cv2.connectedComponentsWithStats(inv, connectivity=4)
     # Identify background labels touching image border
     border_labels = set(np.unique(labels[0, :]).tolist()) | set(np.unique(labels[-1, :]).tolist())
     border_labels |= set(np.unique(labels[:, 0]).tolist()) | set(np.unique(labels[:, -1]).tolist())
 
     holes: List[Tuple[np.ndarray, float, Tuple[float, float]]] = []
+    min_rad_px = min_rad_u / upx
     for lb in range(1, n_cc):
         if lb in border_labels:
             continue
-        hm = labels == lb
-        dt_h = edt(hm) * upx
+        x0 = int(stats[lb, cv2.CC_STAT_LEFT])
+        y0 = int(stats[lb, cv2.CC_STAT_TOP])
+        bw = int(stats[lb, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lb, cv2.CC_STAT_HEIGHT])
+        # Quick upper-bound reject: inscribed radius cannot exceed half of min(bw, bh)
+        if 0.5 * min(bw, bh) + 0.5 < min_rad_px:
+            continue
+        # Local ROI with 1px zero border gives exact same interior EDT as full-canvas EDT
+        roi = np.zeros((bh + 2, bw + 2), dtype=np.uint8)
+        roi[1:-1, 1:-1] = (labels[y0 : y0 + bh, x0 : x0 + bw] == lb).astype(np.uint8)
+        dt_h = cv2.distanceTransform(roi, cv2.DIST_L2, cv2.DIST_MASK_PRECISE) * upx
         rad = float(dt_h.max())
         if rad >= min_rad_u:
-            ys, xs = np.where(hm)
-            holes.append((hm, rad, (float(ys.mean()), float(xs.mean()))))
+            hm = labels == lb
+            cx, cy = float(centroids[lb][0]), float(centroids[lb][1])
+            holes.append((hm, rad, (cy, cx)))
     return holes
 
 
@@ -226,16 +241,25 @@ def analyze_topology_and_bulge_v46(
             ex_mask |= upem_box_to_mask(box, s, pad, margin_u=22.0)
 
     # 1. Connected components on ref and cand + whole-candidate exterior distance field
-    n_ref, ref_lbl = cv2.connectedComponents(ref_bin, connectivity=8)
-    n_cand, cand_lbl = cv2.connectedComponents(cand_bin, connectivity=8)
-    cand_all_dt = edt(cand_bin == 0) * upx
+    n_ref, ref_lbl, ref_stats, _ = cv2.connectedComponentsWithStats(ref_bin, connectivity=8)
+    n_cand, cand_lbl, cand_stats, _ = cv2.connectedComponentsWithStats(cand_bin, connectivity=8)
+    cand_all_dt = _edt_u8(cand_bin == 0) * upx
 
-    # Precompute distance transform per candidate island (only for islands with >= 12 px)
-    cand_isl_dts: Dict[int, np.ndarray] = {}
+    # Precompute near-mask (dt <= broken_dist_u) per candidate island using local ROI EDT (exact match to full-canvas EDT)
+    pad_broken = int(math.ceil(cfg.broken_dist_u / upx)) + 2
+    cand_isl_near: Dict[int, np.ndarray] = {}
     for ci in range(1, n_cand):
-        cm = cand_lbl == ci
-        if int(cm.sum()) >= 12:
-            cand_isl_dts[ci] = edt(~cm) * upx
+        if int(cand_stats[ci, cv2.CC_STAT_AREA]) < 12:
+            continue
+        x0 = max(0, int(cand_stats[ci, cv2.CC_STAT_LEFT]) - pad_broken)
+        y0 = max(0, int(cand_stats[ci, cv2.CC_STAT_TOP]) - pad_broken)
+        x1 = min(s, int(cand_stats[ci, cv2.CC_STAT_LEFT] + cand_stats[ci, cv2.CC_STAT_WIDTH]) + pad_broken)
+        y1 = min(s, int(cand_stats[ci, cv2.CC_STAT_TOP] + cand_stats[ci, cv2.CC_STAT_HEIGHT]) + pad_broken)
+        roi_inv = (cand_lbl[y0:y1, x0:x1] != ci).astype(np.uint8)
+        roi_dt = cv2.distanceTransform(roi_inv, cv2.DIST_L2, cv2.DIST_MASK_PRECISE) * upx
+        near_full = np.zeros((s, s), dtype=bool)
+        near_full[y0:y1, x0:x1] = roi_dt <= cfg.broken_dist_u
+        cand_isl_near[ci] = near_full
 
     # 2. Missing stroke check, broken stroke check & dominant candidate owner per ref island
     missing_count = 0
@@ -244,10 +268,10 @@ def analyze_topology_and_bulge_v46(
     ref_masks: Dict[int, np.ndarray] = {}
 
     for ri in range(1, n_ref):
-        rm = ref_lbl == ri
-        n_rm = int(rm.sum())
+        n_rm = int(ref_stats[ri, cv2.CC_STAT_AREA])
         if n_rm < 16:
             continue
+        rm = ref_lbl == ri
         is_exempt = bool(ex_mask is not None and float((rm & ex_mask).mean()) > 0.45)
         if n_rm >= cfg.missing_stroke_min_px and not is_exempt:
             near_cov = float((cand_all_dt[rm] <= cfg.missing_stroke_dist_u).mean())
@@ -256,22 +280,30 @@ def analyze_topology_and_bulge_v46(
         if is_exempt:
             continue
         ref_masks[ri] = rm
-        r_skel = skeletonize(rm)
-        n_sk = int(r_skel.sum())
+        # Local ROI skeletonize (exact match to full-canvas skeletonize)
+        rx0 = max(0, int(ref_stats[ri, cv2.CC_STAT_LEFT]) - 1)
+        ry0 = max(0, int(ref_stats[ri, cv2.CC_STAT_TOP]) - 1)
+        rx1 = min(s, int(ref_stats[ri, cv2.CC_STAT_LEFT] + ref_stats[ri, cv2.CC_STAT_WIDTH]) + 1)
+        ry1 = min(s, int(ref_stats[ri, cv2.CC_STAT_TOP] + ref_stats[ri, cv2.CC_STAT_HEIGHT]) + 1)
+        r_skel_roi = skeletonize(rm[ry0:ry1, rx0:rx1])
+        sk_ys, sk_xs = np.where(r_skel_roi)
+        n_sk = len(sk_ys)
         if n_sk < 6:
             # Short / circular dot whose medial skeleton has < 6 px: assign dominant owner directly via area mask
             best_ci, best_cov = 0, 0.0
-            for ci, c_dt in cand_isl_dts.items():
-                cov = float((c_dt[rm] <= cfg.broken_dist_u).mean())
+            for ci, c_near in cand_isl_near.items():
+                cov = float(c_near[rm].mean())
                 if cov > best_cov:
                     best_ci, best_cov = ci, cov
             if best_ci > 0 and best_cov >= cfg.broken_cov_thresh:
                 ref_owner[ri] = best_ci
             continue
 
+        sk_ys = sk_ys + ry0
+        sk_xs = sk_xs + rx0
         covs: List[Tuple[int, float]] = []
-        for ci, c_dt in cand_isl_dts.items():
-            cov = float((c_dt[r_skel] <= cfg.broken_dist_u).mean())
+        for ci, c_near in cand_isl_near.items():
+            cov = float(c_near[sk_ys, sk_xs].mean())
             if cov >= cfg.broken_cov_thresh:
                 covs.append((ci, cov))
         covs.sort(key=lambda t: t[1], reverse=True)
@@ -280,17 +312,19 @@ def analyze_topology_and_bulge_v46(
         if len(covs) >= 2:
             # Ensure the 2nd candidate island covers pixels NOT already covered by the 1st
             ci0 = covs[0][0]
-            uncovered = r_skel & (cand_isl_dts[ci0] > cfg.broken_dist_u)
-            n_unc = int(uncovered.sum())
+            unc_mask = ~cand_isl_near[ci0][sk_ys, sk_xs]
+            n_unc = int(unc_mask.sum())
             if n_unc >= max(4, int(0.12 * n_sk)):
+                unc_ys = sk_ys[unc_mask]
+                unc_xs = sk_xs[unc_mask]
                 for ci_other, _ in covs[1:]:
-                    extra_cov = float((cand_isl_dts[ci_other][uncovered] <= cfg.broken_dist_u).sum()) / float(n_sk)
+                    extra_cov = float(cand_isl_near[ci_other][unc_ys, unc_xs].sum()) / float(n_sk)
                     if extra_cov >= cfg.broken_cov_thresh:
                         broken_count += 1
                         break
 
     # 3. Bulge / stroke width consistency on candidate (computed before merged-gap so Bold expansion is known)
-    dt_in_u = edt(cand_bin > 0) * upx
+    dt_in_u = _edt_u8(cand_bin > 0) * upx
     c_skel = skeletonize(cand_bin > 0)
     blob_ratio = 1.0
     med_hw = 0.0
@@ -313,8 +347,15 @@ def analyze_topology_and_bulge_v46(
     # 4. Bold-aware merged gap check: compensate for stroke thickening from Light ref (wght=300) to Bold cand
     merged_count = 0
     ref_ids = sorted(ref_masks.keys())
-    if len(ref_ids) >= 2:
-        ref_dt_in_u = edt(ref_bin > 0) * upx
+    # Only run merged-gap check if at least two ref islands share the same candidate owner
+    owner_groups: Dict[int, List[int]] = {}
+    for ri in ref_ids:
+        oa = ref_owner.get(ri)
+        if oa is not None:
+            owner_groups.setdefault(oa, []).append(ri)
+    shared_groups = [g for g in owner_groups.values() if len(g) >= 2]
+    if shared_groups:
+        ref_dt_in_u = _edt_u8(ref_bin > 0) * upx
         ref_all_skel = skeletonize(ref_bin > 0)
         ref_med_hw = float(np.median(ref_dt_in_u[ref_all_skel])) if ref_all_skel.any() else 20.0
         # Cap target half-width to canonical SkipPro Bold (~40u) so bloated/merged blobs never excuse themselves
@@ -323,24 +364,25 @@ def analyze_topology_and_bulge_v46(
         bold_expand_u = 2.0 * max(0.0, target_hw - ref_med_hw)
         eff_gap_thresh_u = cfg.merged_gap_min_dist_u + 0.65 * bold_expand_u
 
-        ref_dts = {ri: edt(~ref_masks[ri]) * upx for ri in ref_ids}
-        for idx_a in range(len(ref_ids)):
-            ra = ref_ids[idx_a]
-            oa = ref_owner.get(ra)
-            if oa is None:
-                continue
-            for idx_b in range(idx_a + 1, len(ref_ids)):
-                rb = ref_ids[idx_b]
-                if ref_owner.get(rb) != oa:
-                    continue
-                min_gap_u = float(ref_dts[ra][ref_masks[rb]].min())
-                if min_gap_u >= eff_gap_thresh_u:
-                    merged_count += 1
+        ref_dts: Dict[int, np.ndarray] = {}
+        for grp in shared_groups:
+            for idx_a in range(len(grp)):
+                ra = grp[idx_a]
+                dt_ra = ref_dts.get(ra)
+                if dt_ra is None:
+                    dt_ra = _edt_u8(~ref_masks[ra]) * upx
+                    ref_dts[ra] = dt_ra
+                for idx_b in range(idx_a + 1, len(grp)):
+                    rb = grp[idx_b]
+                    min_gap_u = float(dt_ra[ref_masks[rb]].min())
+                    if min_gap_u >= eff_gap_thresh_u:
+                        merged_count += 1
 
-    # 5. Counter / hole checks
-    ref_holes = _extract_holes(ref_bin, upx, cfg.filled_counter_min_rad_u)
-    cand_holes = _extract_holes(cand_bin, upx, cfg.spurious_counter_min_rad_u)
+    # 5. Counter / hole checks (single _extract_holes pass per mask, then filter by radius)
+    ref_holes_all = _extract_holes(ref_bin, upx, 6.0)
     cand_holes_all = _extract_holes(cand_bin, upx, 6.0)
+    ref_holes = [h for h in ref_holes_all if h[1] >= cfg.filled_counter_min_rad_u]
+    cand_holes = [h for h in cand_holes_all if h[1] >= cfg.spurious_counter_min_rad_u]
 
     filled_counters = 0
     for rhm, _, _ in ref_holes:
@@ -348,7 +390,6 @@ def analyze_topology_and_bulge_v46(
         if not matched:
             filled_counters += 1
 
-    ref_holes_all = _extract_holes(ref_bin, upx, 6.0)
     spurious_counters = 0
     for chm, _, _ in cand_holes:
         matched = any(float((chm & rhm).sum()) / max(float(chm.sum()), 1.0) >= 0.12 for rhm, _, _ in ref_holes_all)
@@ -377,6 +418,7 @@ def _unit_vec(v: np.ndarray) -> Optional[np.ndarray]:
 def compute_vector_quality_v46(
     cmds: Sequence[DrawCmd],
     sdf_2d: Optional[np.ndarray] = None,
+    precomputed_sdf_dev: Optional[Tuple[float, float]] = None,
 ) -> Dict[str, float]:
     """
     Measure outline craftsmanship:
@@ -465,7 +507,10 @@ def compute_vector_quality_v46(
         "sdf_p95_dev_u": 0.0,
     }
 
-    if sdf_2d is not None:
+    if precomputed_sdf_dev is not None:
+        res["sdf_max_dev_u"] = round(float(precomputed_sdf_dev[0]), 3)
+        res["sdf_p95_dev_u"] = round(float(precomputed_sdf_dev[1]), 3)
+    elif sdf_2d is not None:
         raw_prm = VecParams(pre_sigma_px=0.0, upsample=2)
         iso_polys_raw = sdf_iso_contours_upem(sdf_2d, raw_prm)
         cand_polys = cmds_to_polylines(cmds, step=2.0)
@@ -524,6 +569,38 @@ def compute_sdf_confidence_v46(
     return out
 
 
+def evaluate_qa_cpu_parts_v46(
+    cand_cmds: List[DrawCmd],
+    ref_sc_cmds: List[DrawCmd],
+    cfg: QAConfig,
+    *,
+    sdf_2d: Optional[np.ndarray] = None,
+    pred_logvar_2d: Optional[np.ndarray] = None,
+    exempt_boxes: Optional[Sequence[BBox]] = None,
+    repair_phantoms: bool = True,
+    precomputed_sdf_dev: Optional[Tuple[float, float]] = None,
+) -> Tuple[List[DrawCmd], int, int, Dict[str, float], Dict[str, float], Dict[str, float]]:
+    """
+    Process-safe CPU-heavy portion of GlyphQAGateV46 (everything except StructuralGateV45):
+    phantom repair + 384px topology/bulge + vector quality + SDF confidence.
+    """
+    if repair_phantoms:
+        cmds_use, n_rep, n_extra = repair_phantom_islands_v46(cand_cmds, ref_sc_cmds, cfg)
+    else:
+        cmds_use, n_rep, n_extra = cand_cmds, 0, 0
+
+    topo = analyze_topology_and_bulge_v46(cmds_use, ref_sc_cmds, cfg, exempt_boxes=exempt_boxes)
+    # Reuse vectorizer SDF deviation when no contours were removed by phantom repair
+    dev_hint = precomputed_sdf_dev if (n_rep == 0 and precomputed_sdf_dev is not None) else None
+    vec_q = compute_vector_quality_v46(cmds_use, sdf_2d=sdf_2d, precomputed_sdf_dev=dev_hint)
+    sdf_q = (
+        compute_sdf_confidence_v46(sdf_2d, pred_logvar_2d=pred_logvar_2d)
+        if sdf_2d is not None
+        else {"sdf_fog_ratio": 0.0, "sdf_fog_area_ratio": 0.0, "sdf_uncert_mean": 0.0}
+    )
+    return cmds_use, n_rep, n_extra, topo, vec_q, sdf_q
+
+
 class GlyphQAGateV46:
     """
     Combined v4.6 Repair + Hard Gate + Soft Scorer.
@@ -552,15 +629,25 @@ class GlyphQAGateV46:
         exempt_boxes: Optional[Sequence[BBox]] = None,
         check_jp_diff: bool = True,
         repair_phantoms: bool = True,
+        precomputed_sdf_dev: Optional[Tuple[float, float]] = None,
+        precomputed_parts: Optional[Tuple[List[DrawCmd], int, int, Dict[str, float], Dict[str, float], Dict[str, float]]] = None,
     ) -> QAResult:
         if not cand_cmds:
             return QAResult(passed=False, score=-100.0, hard_reasons=["empty_cmds"], repaired_cmds=[])
 
-        # 1. Repair phantom islands (< 1500 u^2, < 30% ref overlap)
-        if repair_phantoms:
-            cmds_use, n_rep, n_extra = repair_phantom_islands_v46(cand_cmds, ref_sc_cmds, self.cfg)
+        if precomputed_parts is not None:
+            cmds_use, n_rep, n_extra, topo, vec_q, sdf_q = precomputed_parts
         else:
-            cmds_use, n_rep, n_extra = cand_cmds, 0, 0
+            cmds_use, n_rep, n_extra, topo, vec_q, sdf_q = evaluate_qa_cpu_parts_v46(
+                cand_cmds,
+                ref_sc_cmds,
+                self.cfg,
+                sdf_2d=sdf_2d,
+                pred_logvar_2d=pred_logvar_2d,
+                exempt_boxes=exempt_boxes,
+                repair_phantoms=repair_phantoms,
+                precomputed_sdf_dev=precomputed_sdf_dev,
+            )
 
         hard_reasons: List[str] = []
         if n_extra > 0:
@@ -579,8 +666,6 @@ class GlyphQAGateV46:
                 if k in gm_sg:
                     sg_metrics[f"sg_{k}"] = float(gm_sg[k])
 
-        # 3. 384 px topology & bulge metrics
-        topo = analyze_topology_and_bulge_v46(cmds_use, ref_sc_cmds, self.cfg, exempt_boxes=exempt_boxes)
         if topo["missing_stroke_count"] > 0:
             hard_reasons.append(f"missing_stroke={topo['missing_stroke_count']}")
         if topo["broken_stroke_count"] > 0:
@@ -589,16 +674,6 @@ class GlyphQAGateV46:
             hard_reasons.append(f"merged_gap={topo['merged_gap_count']}")
         if topo["filled_counter_count"] > 0:
             hard_reasons.append(f"filled_counter={topo['filled_counter_count']}")
-
-        # 4. Vector quality metrics
-        vec_q = compute_vector_quality_v46(cmds_use, sdf_2d=sdf_2d)
-
-        # 5. SDF confidence metrics (when SDF provided)
-        sdf_q = (
-            compute_sdf_confidence_v46(sdf_2d, pred_logvar_2d=pred_logvar_2d)
-            if sdf_2d is not None
-            else {"sdf_fog_ratio": 0.0, "sdf_fog_area_ratio": 0.0, "sdf_uncert_mean": 0.0}
-        )
 
         # 6. Soft quality score (higher is better; baseline 100.0 minus calibrated penalties).
         # Hinged SDF/fog/uncertainty tolerances ensure clean neural SDFs are never unfairly penalized
