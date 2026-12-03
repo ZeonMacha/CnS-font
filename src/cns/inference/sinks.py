@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol, Sequence
@@ -17,8 +18,15 @@ from cns.inference.predictor import SDFPrediction
 from cns.qa.gates import GlyphQAGateV46
 from cns.qa.scoring import CandidateItem, SelectionOutcome, select_best_candidate
 from cns.runtime.events import EventBus
+from cns.runtime.lineage import atomic_write_path
 from cns.vectorize.protocol import Vectorizer
 from cns.vectorize.single_pass import SinglePassVectorizer, VecParams
+
+
+def _safe_filename_token(text: str, fallback: str = "item") -> str:
+    """Replace path separators and control characters so filenames stay strictly inside target dir."""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", text).strip().strip(".")
+    return cleaned or fallback
 
 
 class PostSDFSink(Protocol):
@@ -57,10 +65,10 @@ class BitmapSink:
     ) -> None:
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        self.ver_tag = ver_tag.strip() or "cns"
-        self.timestamp = timestamp or time.strftime("%Y%m%d_%H%M%S")
+        self.ver_tag = _safe_filename_token(ver_tag, fallback="cns")
+        self.timestamp = _safe_filename_token(timestamp or time.strftime("%Y%m%d_%H%M%S"), fallback="ts")
         self.size = int(size)
-        self.ext = fmt.lstrip(".").lower() or "png"
+        self.ext = _safe_filename_token(fmt.lstrip(".").lower(), fallback="png")
         self.binary = bool(binary)
         self.aa_width_px = float(aa_width_px)
         self.trunc_px = float(trunc_px)
@@ -85,7 +93,8 @@ class BitmapSink:
                 aa_width_px=self.aa_width_px,
             )
             suffix = f"_s{idx:02d}" if n > 1 else ""
-            out_path = self.out_dir / f"{char}_{self.ver_tag}_{self.timestamp}{suffix}.{self.ext}"
+            safe_ch = _safe_filename_token(char, fallback=f"u{ord(char[0]):04X}" if char else "ch")
+            out_path = self.out_dir / f"{safe_ch}_{self.ver_tag}_{self.timestamp}{suffix}.{self.ext}"
             Image.fromarray(gray, mode="L").save(out_path)
             self.saved_paths.append(out_path)
             written.append(str(out_path))
@@ -137,7 +146,16 @@ class NPZDumpSink:
     def finalize(self) -> Dict[str, Any]:
         self.out_path.parent.mkdir(parents=True, exist_ok=True)
         if not self._sdfs:
-            np.savez_compressed(self.out_path, chars=np.array([]), labels=np.array([]))
+            empty_key = "sdfs_i8" if self.quantize_i8 else "sdfs"
+            empty_dtype = np.int8 if self.quantize_i8 else np.float32
+            with atomic_write_path(self.out_path, suffix=".npz") as tmp_p:
+                with tmp_p.open("wb") as fh:
+                    np.savez_compressed(
+                        fh,
+                        chars=np.array([], dtype="<U1"),
+                        labels=np.array([], dtype="<U1"),
+                        **{empty_key: np.zeros((0, 0, 0), dtype=empty_dtype)},
+                    )
             return {"out_path": str(self.out_path), "count": 0}
 
         sdf_arr = np.stack(self._sdfs, axis=0)
@@ -151,7 +169,9 @@ class NPZDumpSink:
             payload["sdfs"] = sdf_arr
         if self._has_logvar and len(self._logvars) == len(self._sdfs):
             payload["logvars"] = np.stack(self._logvars, axis=0)
-        np.savez_compressed(self.out_path, **payload)
+        with atomic_write_path(self.out_path, suffix=".npz") as tmp_p:
+            with tmp_p.open("wb") as fh:
+                np.savez_compressed(fh, **payload)
         return {"out_path": str(self.out_path), "count": len(self._sdfs)}
 
 
@@ -320,8 +340,9 @@ class ContactSheetSink:
             row_parts.append(pan)
         sheet = np.concatenate(row_parts, axis=1)
 
-        prefix = f"{self.title_prefix}_" if self.title_prefix else ""
-        out_path = self.out_dir / f"{prefix}{char}_sheet.png"
+        prefix = f"{_safe_filename_token(self.title_prefix)}_" if self.title_prefix else ""
+        safe_ch = _safe_filename_token(char, fallback=f"u{ord(char[0]):04X}" if char else "ch")
+        out_path = self.out_dir / f"{prefix}{safe_ch}_sheet.png"
         Image.fromarray(sheet, mode="RGB").save(out_path)
         self.saved_paths.append(out_path)
         return {"sheet_path": str(out_path), "n_panels": len(panels)}

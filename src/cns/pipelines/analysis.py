@@ -28,25 +28,7 @@ DEFAULT_VARIANT_CHARS = "言直令骨微道反食鬼"
 
 def resolve_release_dirs(tag: str, *, root: Optional[Path] = None) -> Tuple[Path, Path, str]:
     """Resolve `(dist_dir, metrics_dir, resolved_tag)` across active `dist/` and `archive/releases/`."""
-    store = ArtifactStore(root)
-    for pattern in (
-        f"CnS-SkipPro-B-{tag}-Full.otf",
-        f"CnS-SkipPro-B-{tag}-Missing.otf",
-        f"CnS-SkipPro-B-{tag}*-Full.otf",
-        f"CnS-SkipPro-B-{tag}*-Missing.otf",
-    ):
-        matches = sorted(store.dist_dir.glob(pattern))
-        if matches:
-            stem = matches[0].stem
-            resolved = stem.removeprefix("CnS-SkipPro-B-").rsplit("-", 1)[0]
-            return store.dist_dir, store.metrics_dir, resolved
-
-    arch_root = store.root / "archive" / "releases"
-    for cand in sorted(arch_root.glob(f"{tag}*")):
-        if cand.is_dir():
-            return cand / "dist", cand / "artifacts" / "metrics", cand.name
-
-    raise FileNotFoundError(f"Release '{tag}' not found in dist/ or archive/releases/")
+    return ArtifactStore(root).find_release(tag)
 
 
 def _load_json(path: Path) -> dict:
@@ -189,8 +171,12 @@ def render_zoom_cell(
     ss: int = 4,
 ) -> Image.Image:
     """Anti-aliased nonzero-winding render of `DrawCmd`s with optional on-curve node overlay."""
-    S = size * ss
+    if size <= 0:
+        raise ValueError(f"size must be positive, got {size}")
     xmin, ymin, xmax, ymax = view
+    if xmax <= xmin or ymax <= ymin:
+        raise ValueError(f"Invalid view bounds {view}: require xmin < xmax and ymin < ymax")
+    S = size * ss
     span = max(xmax - xmin, ymax - ymin)
     scale = S / span
 
@@ -245,12 +231,14 @@ def render_zoom_compare(
 
     sn_sc = SansLightExtractor(noto, language="zh-Hans", weight=noto_weight)
     srcs: List[Tuple[str, SkipProOutlineExtractor]] = []
-    for s in src_specs:
-        name, path_s = s.split("=", 1)
-        srcs.append((name, SkipProOutlineExtractor(path_s)))
-    skip = SkipProOutlineExtractor(skip_otf) if (donor and skip_otf and skip_otf.exists()) else None
-
+    skip: Optional[SkipProOutlineExtractor] = None
     try:
+        for s in src_specs:
+            if "=" not in s:
+                raise ValueError(f"Expected --src in format name=path.otf, got: {s!r}")
+            name, path_s = s.split("=", 1)
+            srcs.append((name.strip() or Path(path_s).stem, SkipProOutlineExtractor(path_s)))
+        skip = SkipProOutlineExtractor(skip_otf) if (donor and skip_otf and skip_otf.exists()) else None
         char_list = list(chars)
         cols = [f"Noto SC w{noto_weight}"] + [n for n, _ in srcs] + (["SkipPro donor"] if skip else [])
         head_h, label_h = 34, 26

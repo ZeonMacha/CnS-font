@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
@@ -98,6 +99,7 @@ class SDFPredictor:
         self.trunc_px = float(self.resolved_meta.trunc_px)
         self.max_shift_px = float(self.resolved_meta.max_shift_px)
         self.noto_weight = self.resolved_meta.noto_weight
+        self._lock = threading.RLock()
 
     def build_base_features(self, ch: str, ref_cmds: List[DrawCmd]) -> "BaseFeatures":
         from cns.inference.perturbations import BaseFeatures
@@ -157,35 +159,38 @@ class SDFPredictor:
         if not xs:
             return [], []
 
-        if mc_dropout and hasattr(self.model, "set_mc_dropout"):
-            self.model.set_mc_dropout(True)
-        elif mc_dropout:
-            for m in self.model.modules():
-                if isinstance(m, (torch.nn.Dropout, torch.nn.Dropout2d, torch.nn.MultiheadAttention)):
-                    m.train(True)
+        with self._lock:
+            if mc_dropout and hasattr(self.model, "set_mc_dropout"):
+                self.model.set_mc_dropout(True)
+            elif mc_dropout:
+                for m in self.model.modules():
+                    if isinstance(m, (torch.nn.Dropout, torch.nn.Dropout2d, torch.nn.MultiheadAttention)):
+                        m.train(True)
 
-        amp_dtype = (
-            torch.bfloat16
-            if (self.device.type == "cuda" and torch.cuda.is_bf16_supported())
-            else torch.float16
-        )
-        xt = torch.from_numpy(np.stack(xs, axis=0)).to(self.device)
-        with torch.no_grad():
-            with torch.autocast(
-                device_type=self.device.type,
-                dtype=amp_dtype,
-                enabled=(self.device.type == "cuda"),
-            ):
-                if self.is_v46:
-                    pred_t, _, lv_t = self.model(xt, return_uncertainty=True)
-                    lv_np = lv_t[:, 0].float().cpu().numpy()
-                else:
-                    pred_t, _ = self.model(xt)
-                    lv_np = None
+            try:
+                amp_dtype = (
+                    torch.bfloat16
+                    if (self.device.type == "cuda" and torch.cuda.is_bf16_supported())
+                    else torch.float16
+                )
+                xt = torch.from_numpy(np.stack(xs, axis=0)).to(self.device)
+                with torch.no_grad():
+                    with torch.autocast(
+                        device_type=self.device.type,
+                        dtype=amp_dtype,
+                        enabled=(self.device.type == "cuda"),
+                    ):
+                        if self.is_v46:
+                            pred_t, _, lv_t = self.model(xt, return_uncertainty=True)
+                            lv_np = lv_t[:, 0].float().cpu().numpy()
+                        else:
+                            pred_t, _ = self.model(xt)
+                            lv_np = None
 
-        pred_np = pred_t[:, 0].float().cpu().numpy()
-        if mc_dropout:
-            self.model.eval()
+                pred_np = pred_t[:, 0].float().cpu().numpy()
+            finally:
+                if mc_dropout:
+                    self.model.eval()
 
         sdfs = [pred_np[i] for i in range(len(xs))]
         lvs = [lv_np[i] if lv_np is not None else None for i in range(len(xs))]

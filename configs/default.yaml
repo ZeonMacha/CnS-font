@@ -32,7 +32,7 @@ model:
 vectorizer:
   name: single_pass
   fit_tol_u: 2.2
-  smooth_iters: 12
+  smooth_iters: 4
 
 qa:
   detail_qa: false

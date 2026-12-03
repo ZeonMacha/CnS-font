@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
 import uharfbuzz as hb
+from fontTools.pens.qu2cuPen import Qu2CuPen
 from fontTools.pens.recordingPen import RecordingPen
 from fontTools.ttLib import TTFont
 from scipy.ndimage import distance_transform_edt as edt
@@ -50,14 +52,16 @@ class HBOutlineExtractor:
         self._df.set_close_path_func(lambda c: c.append(("closePath", [])))
         self._cache: Dict[Tuple[str, str], Tuple[int, List[DrawCmd]]] = {}
         self._union_cache: Dict[Tuple[str, str], List[DrawCmd]] = {}
+        self._lock = threading.RLock()
 
     def get_unioned_cmds(self, char: str, language: str = "zh-Hans") -> List[DrawCmd]:
         """Merge overlapping CFF2 sub-strokes into clean topological islands via pathops."""
         key = (char, language)
-        if key not in self._union_cache:
-            _, raw = self.get_gid_and_cmds(char, language)
-            self._union_cache[key] = boolean_union_cmds([raw]) if raw else []
-        return self._union_cache[key]
+        with self._lock:
+            if key not in self._union_cache:
+                _, raw = self.get_gid_and_cmds(char, language)
+                self._union_cache[key] = boolean_union_cmds([raw]) if raw else []
+            return self._union_cache[key]
 
     @staticmethod
     def _quad_to_cubic(x1: float, y1: float, x2: float, y2: float, c: List[DrawCmd]) -> None:
@@ -83,13 +87,14 @@ class HBOutlineExtractor:
 
     def get_gid_and_cmds(self, char: str, language: str = "zh-Hans") -> Tuple[int, List[DrawCmd]]:
         key = (char, language)
-        if key not in self._cache:
-            gid = self.shape_gid(char, language)
-            cmds: List[DrawCmd] = []
-            if gid > 0:
-                self.font.draw_glyph(gid, self._df, cmds)
-            self._cache[key] = (gid, cmds)
-        return self._cache[key]
+        with self._lock:
+            if key not in self._cache:
+                gid = self.shape_gid(char, language)
+                cmds: List[DrawCmd] = []
+                if gid > 0:
+                    self.font.draw_glyph(gid, self._df, cmds)
+                self._cache[key] = (gid, cmds)
+            return self._cache[key]
 
     def get_cmds(self, char: str, unioned: bool = True, language: str = "zh-Hans") -> List[DrawCmd]:
         """Convenience wrapper: return raw or unioned DrawCmd list for a character."""
@@ -128,7 +133,11 @@ class SansLightExtractor(HBOutlineExtractor):
 
 
 class SkipProOutlineExtractor:
-    """Direct 1000-UPEM CFF outline reader for `FOT-SkipPro-B.OTF` or any CFF/TTF OTF."""
+    """Direct 1000-UPEM cubic outline reader for `FOT-SkipPro-B.OTF` or any CFF/TTF font.
+
+    TrueType quadratic `qCurveTo` contours are transparently converted to cubic `curveTo`
+    so downstream CFF rasterizers/packagers always receive cubic `DrawCmd` invariants.
+    """
 
     def __init__(self, otf_path: str | Path) -> None:
         self.otf_path = str(otf_path)
@@ -136,25 +145,38 @@ class SkipProOutlineExtractor:
         self.cmap: Dict[int, str] = self.tt.getBestCmap() or {}
         self.glyph_set = self.tt.getGlyphSet()
         self._cache: Dict[str, List[DrawCmd]] = {}
+        self._lock = threading.RLock()
+        self._closed = False
 
     def has_char(self, char: str) -> bool:
-        return ord(char) in self.cmap
+        return len(char) == 1 and ord(char) in self.cmap
 
     def get_cmds(self, char: str) -> List[DrawCmd]:
-        if char not in self._cache:
-            cp = ord(char)
-            if cp not in self.cmap:
-                self._cache[char] = []
-            else:
-                rec = RecordingPen()
-                self.glyph_set[self.cmap[cp]].draw(rec)
-                self._cache[char] = [
-                    (op, [(float(x), float(y)) for x, y in pts]) for op, pts in rec.value
-                ]
-        return self._cache[char]
+        if len(char) != 1:
+            return []
+        with self._lock:
+            if char not in self._cache:
+                cp = ord(char)
+                if cp not in self.cmap:
+                    self._cache[char] = []
+                else:
+                    rec = RecordingPen()
+                    self.glyph_set[self.cmap[cp]].draw(rec)
+                    raw_val = rec.value
+                    if any(op == "qCurveTo" for op, _ in raw_val):
+                        cubic_rec = RecordingPen()
+                        rec.replay(Qu2CuPen(cubic_rec, max_err=0.5, all_cubic=True))
+                        raw_val = cubic_rec.value
+                    self._cache[char] = [
+                        (op, [(float(x), float(y)) for x, y in pts]) for op, pts in raw_val
+                    ]
+            return self._cache[char]
 
     def close(self) -> None:
-        self.tt.close()
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self.tt.close()
 
     def __enter__(self) -> "SkipProOutlineExtractor":
         return self

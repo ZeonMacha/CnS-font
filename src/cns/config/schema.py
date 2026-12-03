@@ -61,7 +61,7 @@ class ModelConfig:
 class VectorizerConfig:
     name: str = "single_pass"
     fit_tol_u: float = 2.2
-    smooth_iters: int = 12
+    smooth_iters: int = 4
 
 
 @dataclass

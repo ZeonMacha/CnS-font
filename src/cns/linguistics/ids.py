@@ -36,22 +36,28 @@ def parse_cjkvi_ids(ids_path: str | Path) -> Dict[str, str]:
     if not p.exists():
         return {}
     ids_map: Dict[str, str] = {}
-    for line in p.read_text(encoding="utf-8").splitlines():
+    for line in p.read_text(encoding="utf-8-sig").splitlines():
         if not line or line.startswith("#") or "\t" not in line:
             continue
         parts = line.split("\t")
         if len(parts) < 3:
             continue
-        ch, seqs = parts[1], parts[2:]
-        chosen = None
+        ch = parts[1].strip()
+        if not ch:
+            continue
+        seqs = [s.strip() for s in parts[2:] if s.strip() and not s.strip().startswith("#")]
+        if not seqs:
+            continue
+        chosen: Optional[str] = None
         for s in seqs:
             m = re.search(r"\[([A-Z]+)\]", s)
             if not m or "G" in m.group(1):
-                chosen = re.sub(r"\[.*?\]", "", s)
+                chosen = re.sub(r"\[.*?\]", "", s).strip()
                 break
         if chosen is None:
-            chosen = re.sub(r"\[.*?\]", "", seqs[0])
-        ids_map[ch] = chosen
+            chosen = re.sub(r"\[.*?\]", "", seqs[0]).strip()
+        if chosen:
+            ids_map[ch] = chosen
     return ids_map
 
 
@@ -74,6 +80,8 @@ def top_split(seq: str) -> Tuple[Optional[str], List[str]]:
         if need != 0:
             return None, [seq]
         comps.append(seq[st:i])
+    if i != len(seq):
+        return None, [seq]
     return idc, comps
 
 
@@ -119,6 +127,8 @@ def assign_islands_to_slots(
     slot_boxes_norm: Optional[List[BBox]] = None,
 ) -> List[List[ContourIsland]]:
     """Assign glyph ContourIslands to IDS slots using spatial geometry or reference boxes."""
+    if n_slots <= 0:
+        return []
     buckets: List[List[ContourIsland]] = [[] for _ in range(n_slots)]
     if not islands:
         return buckets

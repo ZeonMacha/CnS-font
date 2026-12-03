@@ -56,6 +56,12 @@ class OTFInputSource:
     def close(self) -> None:
         self.extractor.close()
 
+    def __enter__(self) -> "OTFInputSource":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
 
 class DictInputSource:
     """In-memory dictionary input source (useful for tests or pre-extracted glyph caches)."""
@@ -161,21 +167,35 @@ class InferencePipeline:
             "sinks": sink_outputs,
         }
 
+    def close(self) -> None:
+        self.source.close()
+
+    def __enter__(self) -> "InferencePipeline":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
     def run(
         self,
         chars: Iterable[str],
         *,
         per_char_context: Optional[Dict[str, Dict[str, Any]]] = None,
+        close_source: bool = False,
     ) -> PipelineRunReport:
         report = PipelineRunReport()
         ctx_map = per_char_context or {}
-        for ch in chars:
-            res = self.run_char(ch, extra_context=ctx_map.get(ch))
-            if res is None:
-                report.skipped.append(ch)
-            else:
-                report.processed.append(ch)
-                report.per_char[ch] = res
-        for sink in self.sinks:
-            report.sink_summaries[sink.name] = sink.finalize()
+        try:
+            for ch in chars:
+                res = self.run_char(ch, extra_context=ctx_map.get(ch))
+                if res is None:
+                    report.skipped.append(ch)
+                else:
+                    report.processed.append(ch)
+                    report.per_char[ch] = res
+            for sink in self.sinks:
+                report.sink_summaries[sink.name] = sink.finalize()
+        finally:
+            if close_source:
+                self.close()
         return report

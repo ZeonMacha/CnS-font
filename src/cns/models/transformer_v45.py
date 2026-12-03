@@ -35,8 +35,12 @@ class GlobalGlyphTransformerV45(nn.Module):
         self.canvas_size = canvas_size
         self.patch_size = patch_size
         self.d_model = d_model
+        self.n_heads = n_heads
+        self.n_transformer_layers = n_transformer_layers
         self.max_shift_px = max_shift_px
 
+        if canvas_size <= 0 or (canvas_size % patch_size) != 0:
+            raise ValueError(f"canvas_size ({canvas_size}) must be a positive multiple of patch_size ({patch_size})")
         self.grid_h = canvas_size // patch_size
         self.grid_w = canvas_size // patch_size
 
@@ -102,6 +106,10 @@ class GlobalGlyphTransformerV45(nn.Module):
                 m.train(enabled)
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        if x.ndim != 4 or x.size(2) != self.canvas_size or x.size(3) != self.canvas_size:
+            raise ValueError(
+                f"Expected input tensor [B, C, {self.canvas_size}, {self.canvas_size}], got {tuple(x.shape)}"
+            )
         ch0 = x[:, 0:1]
         ch1 = x[:, 1:2]
 

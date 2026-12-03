@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import fields, is_dataclass
+import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, Mapping, Optional, Type, TypeVar
 
@@ -25,19 +26,24 @@ def _deep_merge(base: Dict[str, Any], patch: Mapping[str, Any]) -> Dict[str, Any
 
 def _load_yaml_raw(path: Path, seen: Optional[set[Path]] = None) -> Dict[str, Any]:
     resolved = path.resolve()
-    seen = seen or set()
-    if resolved in seen:
+    branch_seen = set(seen) if seen else set()
+    if resolved in branch_seen:
         raise ValueError(f"Circular config inheritance detected: {resolved}")
-    seen.add(resolved)
+    branch_seen.add(resolved)
 
-    data = yaml.safe_load(resolved.read_text(encoding="utf-8")) or {}
+    try:
+        data = yaml.safe_load(resolved.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML syntax in {resolved}: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"Config file must contain a YAML mapping: {resolved}")
 
     parent_rel = data.pop("inherits", None)
-    if parent_rel:
+    if parent_rel is not None:
+        if not isinstance(parent_rel, str) or not parent_rel.strip():
+            raise ValueError(f"'inherits' must be a non-empty relative path string in {resolved}, got: {parent_rel!r}")
         parent_path = (resolved.parent / parent_rel).resolve()
-        parent_data = _load_yaml_raw(parent_path, seen=seen)
+        parent_data = _load_yaml_raw(parent_path, seen=branch_seen)
         data = _deep_merge(parent_data, data)
     return data
 
@@ -48,14 +54,17 @@ def _coerce_dataclass(cls: Type[T], data: Mapping[str, Any]) -> T:
     unknown = set(data) - set(valid)
     if unknown:
         raise ValueError(f"Unknown config keys for {cls.__name__}: {sorted(unknown)}")
-    for name, f in valid.items():
+    default_inst = cls()
+    for name in valid:
         if name not in data:
             continue
         val = data[name]
-        # Resolve nested dataclass fields directly from current default instance
-        default_inst = cls()
         cur_val = getattr(default_inst, name)
-        if is_dataclass(cur_val) and isinstance(val, Mapping):
+        if is_dataclass(cur_val):
+            if not isinstance(val, Mapping):
+                raise ValueError(
+                    f"Config section '{name}' for {cls.__name__} must be a mapping, got {type(val).__name__}"
+                )
             kwargs[name] = _coerce_dataclass(type(cur_val), val)
         else:
             kwargs[name] = val
@@ -69,7 +78,12 @@ def parse_override_items(items: Iterable[str]) -> Dict[str, Any]:
         if "=" not in item:
             raise ValueError(f"Override must be key=value, got: {item!r}")
         key_path, raw_val = item.split("=", 1)
-        val = yaml.safe_load(raw_val)
+        try:
+            val = yaml.safe_load(raw_val)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"Invalid YAML value in override {item!r}: {exc}") from exc
+        if isinstance(val, (datetime.date, datetime.datetime)):
+            val = raw_val.strip()
         parts = [p.strip() for p in key_path.split(".") if p.strip()]
         if not parts:
             raise ValueError(f"Empty override key in: {item!r}")

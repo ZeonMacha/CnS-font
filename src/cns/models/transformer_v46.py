@@ -49,9 +49,13 @@ class GlobalGlyphTransformerV46(nn.Module):
         self.canvas_size = canvas_size
         self.patch_size = patch_size
         self.d_model = d_model
+        self.n_heads = n_heads
+        self.n_transformer_layers = n_transformer_layers
         self.max_shift_px = max_shift_px
         self.use_local_attn_32 = use_local_attn_32
 
+        if canvas_size <= 0 or (canvas_size % patch_size) != 0:
+            raise ValueError(f"canvas_size ({canvas_size}) must be a positive multiple of patch_size ({patch_size})")
         self.grid_h = canvas_size // patch_size
         self.grid_w = canvas_size // patch_size
 
@@ -145,6 +149,10 @@ class GlobalGlyphTransformerV46(nn.Module):
         x: torch.Tensor,
         return_uncertainty: bool = True,
     ) -> Union[Tuple[torch.Tensor, torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]:
+        if x.ndim != 4 or x.size(2) != self.canvas_size or x.size(3) != self.canvas_size:
+            raise ValueError(
+                f"Expected input tensor [B, C, {self.canvas_size}, {self.canvas_size}], got {tuple(x.shape)}"
+            )
         if x.size(1) < self.in_channels:
             pad_c = self.in_channels - x.size(1)
             x = torch.cat(
@@ -208,13 +216,19 @@ def load_v45_weights_into_v46(
     dst_state = model.state_dict()
     loaded, expanded, skipped = 0, 0, 0
     for k, v in raw_state.items():
-        if k not in dst_state:
+        if k not in dst_state or not isinstance(v, torch.Tensor):
             skipped += 1
             continue
         if dst_state[k].shape == v.shape:
             dst_state[k].copy_(v)
             loaded += 1
-        elif k == "stem.0.net.0.weight" and v.ndim == 4 and dst_state[k].ndim == 4:
+        elif (
+            k == "stem.0.net.0.weight"
+            and v.ndim == 4
+            and dst_state[k].ndim == 4
+            and dst_state[k].shape[0] == v.shape[0]
+            and dst_state[k].shape[2:] == v.shape[2:]
+        ):
             c_copy = min(dst_state[k].shape[1], v.shape[1])
             dst_state[k].zero_()
             dst_state[k][:, :c_copy].copy_(v[:, :c_copy])

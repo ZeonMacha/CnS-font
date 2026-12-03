@@ -38,19 +38,28 @@ from cns.linguistics.tg8105 import load_tg8105_table
 from cns.qa.context import QAConfig
 from cns.qa.gates import GlyphQAGateV46, StructuralGateV45
 from cns.qa.scoring import CandidateItem, SelectionOutcome, select_best_candidate, summarize_instability_by_radical
+from cns.runtime.lineage import atomic_write_path, write_json_atomic
 from cns.vectorize.single_pass import SinglePassVectorizer, VecParams
 
 
 def parse_otf_sources(raw_specs: Sequence[str]) -> List[Tuple[str, SkipProOutlineExtractor]]:
     out: List[Tuple[str, SkipProOutlineExtractor]] = []
-    for spec in raw_specs:
-        if "=" not in spec:
-            raise ValueError(f"Expected name=path.otf, got: {spec}")
-        name, path_s = spec.split("=", 1)
-        p = Path(path_s)
-        if not p.exists():
-            raise FileNotFoundError(f"OTF source not found: {p}")
-        out.append((name.strip(), SkipProOutlineExtractor(p)))
+    try:
+        for spec in raw_specs:
+            if "=" not in spec:
+                raise ValueError(f"Expected name=path.otf, got: {spec}")
+            name, path_s = spec.split("=", 1)
+            clean_name = name.strip()
+            if not clean_name:
+                raise ValueError(f"Empty source name in spec: {spec}")
+            p = Path(path_s)
+            if not p.exists():
+                raise FileNotFoundError(f"OTF source not found: {p}")
+            out.append((clean_name, SkipProOutlineExtractor(p)))
+    except BaseException:
+        for _, ext in out:
+            ext.close()
+        raise
     return out
 
 
@@ -81,11 +90,15 @@ def export_pseudo_npz(
     min_score: float = 82.0,
     canvas_size: int = 256,
 ) -> int:
-    chosen = [oc for oc in outcomes if oc.gate_passed and oc.score >= min_score and oc.selected_cmds]
+    chosen = [
+        oc
+        for oc in outcomes
+        if oc.gate_passed and oc.score >= min_score and oc.selected_cmds and oc.char in sc_cmds_map
+    ]
     if not chosen:
         return 0
 
-    trunc_px = 16.0
+    trunc_px = 16.0 * (canvas_size / 256.0)
     chars_out: List[str] = []
     inputs_i8 = np.empty((len(chosen), 4, canvas_size, canvas_size), dtype=np.int8)
     targets_i8 = np.empty((len(chosen), 1, canvas_size, canvas_size), dtype=np.int8)
@@ -116,14 +129,15 @@ def export_pseudo_npz(
         conf = 0.6 + 0.4 * float(np.clip((oc.score - min_score) / max(115.0 - min_score, 1.0), 0.0, 1.0))
         weights[i] = conf
 
-    out_npz.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        out_npz,
-        chars=np.array(chars_out),
-        inputs_i8=inputs_i8,
-        targets_i8=targets_i8,
-        weights=weights,
-    )
+    with atomic_write_path(out_npz, suffix=".npz") as tmp_p:
+        with tmp_p.open("wb") as fh:
+            np.savez_compressed(
+                fh,
+                chars=np.array(chars_out),
+                inputs_i8=inputs_i8,
+                targets_i8=targets_i8,
+                weights=weights,
+            )
     return len(chosen)
 
 
@@ -179,71 +193,75 @@ def run_direct_bmp(
     warnings_out: List[str] = []
     sink_summaries: Dict[str, Any] = {}
 
-    if ckpt is not None:
-        if noto_sans is None or not noto_sans.exists():
-            raise FileNotFoundError(f"Valid --noto_sans font required for neural inference: {noto_sans}")
-        predictor = SDFPredictor(ckpt, noto_weight=noto_weight, ids_map=ids_map)
-        warnings_out.extend(predictor.warnings)
-        source = NotoInputSource(noto_sans, language="zh-Hans", weight=predictor.noto_weight)
-
-        if use_jitter:
-            pert = RandomJitterPerturbation(
-                num_samples=n_samples,
-                base_dw=dw,
-                base_r_u=r_u,
-                mc_dropout=use_mc,
-                seed=seed,
-            )
-        elif n_samples > 1 and use_mc:
-            pert = MCDropoutPerturbation(num_samples=n_samples, base_dw=dw, base_r_u=r_u)
-        else:
-            pert = IdentityPerturbation(dw=dw, r_u=r_u, mc_dropout=use_mc)
-
-        agg = (
-            ConsensusMeanAggregator(append=True)
-            if (consensus and n_samples > 1)
-            else PassThroughAggregator()
-        )
-        ver_tag = version.strip() or infer_version_tag(ckpt)
-        bmp_sink = BitmapSink(
-            bmp_dir,
-            ver_tag=ver_tag,
-            timestamp=timestamp,
-            size=size,
-            fmt=clean_ext,
-            binary=binary,
-            trunc_px=predictor.trunc_px,
-        )
-        sinks: List[Any] = [bmp_sink]
-        if dump_npz is not None:
-            sinks.append(NPZDumpSink(dump_npz))
-        if contact_sheet_dir is not None:
-            sinks.append(ContactSheetSink(contact_sheet_dir, cell_size=size, trunc_px=predictor.trunc_px))
-
-        pipe = InferencePipeline(
-            source=source,
-            predictor=predictor,
-            perturbation=pert,
-            aggregator=agg,
-            sinks=sinks,
-        )
-        rep = pipe.run(chars)
-        saved += len(bmp_sink.saved_paths)
-        skipped += len(rep.skipped)
-        sink_summaries = rep.sink_summaries
-
+    # Validate & open OTF sources upfront so malformed specs fail fast before neural inference
     otf_extractors = parse_otf_sources(otf_srcs)
-    use_explicit_ver_for_otf = bool(version.strip()) and ckpt is None and len(otf_extractors) == 1
     try:
+        if ckpt is not None:
+            if noto_sans is None or not noto_sans.exists():
+                raise FileNotFoundError(f"Valid --noto_sans font required for neural inference: {noto_sans}")
+            predictor = SDFPredictor(ckpt, noto_weight=noto_weight, ids_map=ids_map)
+            warnings_out.extend(predictor.warnings)
+            source = NotoInputSource(noto_sans, language="zh-Hans", weight=predictor.noto_weight)
+
+            if use_jitter:
+                pert = RandomJitterPerturbation(
+                    num_samples=n_samples,
+                    base_dw=dw,
+                    base_r_u=r_u,
+                    mc_dropout=use_mc,
+                    seed=seed,
+                )
+            elif n_samples > 1 and use_mc:
+                pert = MCDropoutPerturbation(num_samples=n_samples, base_dw=dw, base_r_u=r_u)
+            else:
+                pert = IdentityPerturbation(dw=dw, r_u=r_u, mc_dropout=use_mc)
+
+            agg = (
+                ConsensusMeanAggregator(append=True)
+                if (consensus and n_samples > 1)
+                else PassThroughAggregator()
+            )
+            ver_tag = version.strip() or infer_version_tag(ckpt)
+            bmp_sink = BitmapSink(
+                bmp_dir,
+                ver_tag=ver_tag,
+                timestamp=timestamp,
+                size=size,
+                fmt=clean_ext,
+                binary=binary,
+                trunc_px=predictor.trunc_px,
+            )
+            sinks: List[Any] = [bmp_sink]
+            if dump_npz is not None:
+                sinks.append(NPZDumpSink(dump_npz))
+            if contact_sheet_dir is not None:
+                sinks.append(ContactSheetSink(contact_sheet_dir, cell_size=size, trunc_px=predictor.trunc_px))
+
+            with InferencePipeline(
+                source=source,
+                predictor=predictor,
+                perturbation=pert,
+                aggregator=agg,
+                sinks=sinks,
+            ) as pipe:
+                rep = pipe.run(chars)
+            saved += len(bmp_sink.saved_paths)
+            skipped += len(rep.skipped)
+            sink_summaries = rep.sink_summaries
+
+        from cns.inference.sinks import _safe_filename_token
+
+        use_explicit_ver_for_otf = bool(version.strip()) and ckpt is None and len(otf_extractors) == 1
         for ch in chars:
+            safe_ch = _safe_filename_token(ch, fallback=f"u{ord(ch[0]):04X}" if ch else "ch")
             for src_name, ext_otf in otf_extractors:
                 c_otf = ext_otf.get_cmds(ch)
                 if not c_otf:
                     continue
                 mask = rasterize_cmds(c_otf, canvas_size=size, padding=96.0)
                 gray = np.where(mask, 0, 255).astype(np.uint8)
-                ver = version.strip() if use_explicit_ver_for_otf else src_name
-                out_path = bmp_dir / f"{ch}_{ver}_{timestamp}.{clean_ext}"
+                ver = _safe_filename_token(version.strip() if use_explicit_ver_for_otf else src_name, fallback="otf")
+                out_path = bmp_dir / f"{safe_ch}_{ver}_{timestamp}.{clean_ext}"
                 Image.fromarray(gray, mode="L").save(out_path)
                 saved += 1
     finally:
@@ -283,67 +301,69 @@ def run_sample_selection(
     dump_npz: Optional[Path] = None,
     contact_sheet_dir: Optional[Path] = None,
     tag_prefix: str = "sdf",
+    vec_params: Optional[VecParams] = None,
 ) -> Dict[str, Any]:
     """Multi-candidate neural + OTF sampling, QA gating, consensus scoring & export."""
     t0 = time.time()
     out_dir.mkdir(parents=True, exist_ok=True)
     ids_map = parse_cjkvi_ids(ids_path) if (ids_path and ids_path.exists()) else {}
 
-    predictor: Optional[SDFPredictor] = None
-    eff_noto_weight = noto_weight
-    if ckpt is not None:
-        predictor = SDFPredictor(ckpt, noto_weight=noto_weight, ids_map=ids_map)
-        eff_noto_weight = predictor.noto_weight
-
-    sn_sc = SansLightExtractor(noto_sans, language="zh-Hans", weight=eff_noto_weight)
-    sn_jp = SansLightExtractor(noto_sans, language="ja", weight=eff_noto_weight) if use_structural_gate else None
-    sg = StructuralGateV45(sn_jp, sn_sc) if (use_structural_gate and sn_jp is not None) else None
-    qa_gate = GlyphQAGateV46(structural_gate=sg, cfg=QAConfig())
-    vec_params = VecParams()
     otf_extractors = parse_otf_sources(otf_srcs)
-
     pipe: Optional[InferencePipeline] = None
     vec_sink: Optional[VectorizeQASink] = None
-    if predictor is not None:
-        pert = PerturbationChain(
-            [
-                WidthJitterPerturbation(tag_prefix=tag_prefix),
-                TranslateTTAPerturbation(tag_prefix=tag_prefix),
-                MCDropoutPerturbation(num_samples=mc_samples, tag_prefix=tag_prefix),
-            ]
-        )
-        agg = AggregatorChain(
-            [
-                ConsensusMeanAggregator(append=True, label=f"{tag_prefix}_consensus"),
-                FogStatsAggregator(trunc_px=predictor.trunc_px),
-            ]
-        )
-        vec_sink = VectorizeQASink(
-            vectorizer=SinglePassVectorizer(vec_params),
-            qa_gate=qa_gate,
-            revec_otf_candidates=revec_otf,
-            vec_params=vec_params,
-            check_jp_diff=False,
-        )
-        sinks: List[Any] = [vec_sink]
-        if dump_npz is not None:
-            sinks.append(NPZDumpSink(dump_npz))
-        if contact_sheet_dir is not None:
-            sinks.append(ContactSheetSink(contact_sheet_dir, trunc_px=predictor.trunc_px))
-        pipe = InferencePipeline(
-            source=NotoInputSource(noto_sans, language="zh-Hans", weight=eff_noto_weight),
-            predictor=predictor,
-            perturbation=pert,
-            aggregator=agg,
-            sinks=sinks,
-        )
-
     outcomes: List[SelectionOutcome] = []
     sc_cmds_map: Dict[str, List[DrawCmd]] = {}
     manifest: Dict[str, Any] = {}
     otf_glyphs: Dict[int, List[DrawCmd]] = {}
 
     try:
+        predictor: Optional[SDFPredictor] = None
+        eff_noto_weight = noto_weight
+        if ckpt is not None:
+            predictor = SDFPredictor(ckpt, noto_weight=noto_weight, ids_map=ids_map)
+            eff_noto_weight = predictor.noto_weight
+
+        sn_sc = SansLightExtractor(noto_sans, language="zh-Hans", weight=eff_noto_weight)
+        sn_jp = SansLightExtractor(noto_sans, language="ja", weight=eff_noto_weight) if use_structural_gate else None
+        sg = StructuralGateV45(sn_jp, sn_sc) if (use_structural_gate and sn_jp is not None) else None
+        qa_cfg = QAConfig(trunc_px=predictor.trunc_px if predictor is not None else 16.0)
+        qa_gate = GlyphQAGateV46(structural_gate=sg, cfg=qa_cfg)
+        eff_vec_params = vec_params or VecParams()
+
+        if predictor is not None:
+            pert = PerturbationChain(
+                [
+                    WidthJitterPerturbation(tag_prefix=tag_prefix),
+                    TranslateTTAPerturbation(tag_prefix=tag_prefix),
+                    MCDropoutPerturbation(num_samples=mc_samples, tag_prefix=tag_prefix),
+                ]
+            )
+            agg = AggregatorChain(
+                [
+                    ConsensusMeanAggregator(append=True, label=f"{tag_prefix}_consensus"),
+                    FogStatsAggregator(trunc_px=predictor.trunc_px),
+                ]
+            )
+            vec_sink = VectorizeQASink(
+                vectorizer=SinglePassVectorizer(eff_vec_params),
+                qa_gate=qa_gate,
+                revec_otf_candidates=revec_otf,
+                vec_params=eff_vec_params,
+                check_jp_diff=False,
+            )
+            sinks: List[Any] = [vec_sink]
+            if dump_npz is not None:
+                sinks.append(NPZDumpSink(dump_npz))
+            if contact_sheet_dir is not None:
+                sinks.append(ContactSheetSink(contact_sheet_dir, trunc_px=predictor.trunc_px))
+            pipe = InferencePipeline(
+                source=NotoInputSource(noto_sans, language="zh-Hans", weight=eff_noto_weight),
+                predictor=predictor,
+                perturbation=pert,
+                aggregator=agg,
+                sinks=sinks,
+            )
+
         for ch in chars:
             sc_cmds = sn_sc.get_gid_and_cmds(ch, "zh-Hans")[1]
             if not sc_cmds:
@@ -371,7 +391,7 @@ def run_sample_selection(
                     qa_gate,
                     check_jp_diff=False,
                     revec_otf_candidates=revec_otf,
-                    vec_params=vec_params,
+                    vec_params=eff_vec_params,
                 )
 
             outcomes.append(oc)
@@ -391,16 +411,14 @@ def run_sample_selection(
             for sink in pipe.sinks:
                 sink.finalize()
     finally:
+        if pipe is not None:
+            pipe.close()
         for _, ext in otf_extractors:
             ext.close()
 
-    (out_dir / "v46_selection_manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    write_json_atomic(out_dir / "v46_selection_manifest.json", manifest)
     instab_summary = summarize_instability_by_radical(outcomes, ids_map)
-    (out_dir / "v46_instability_by_radical.json").write_text(
-        json.dumps(instab_summary, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    write_json_atomic(out_dir / "v46_instability_by_radical.json", instab_summary)
 
     n_pseudo = 0
     if export_pseudo is not None:

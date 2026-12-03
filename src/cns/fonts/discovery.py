@@ -57,6 +57,7 @@ def find_sc_ttc_index(font_path: str | Path) -> int:
     p = Path(font_path)
     if p.suffix.lower() != ".ttc":
         return 0
+    ttc: Optional[TTCollection] = None
     try:
         ttc = TTCollection(str(p), lazy=True)
         for idx, tt in enumerate(ttc.fonts):
@@ -69,3 +70,9 @@ def find_sc_ttc_index(font_path: str | Path) -> int:
         return 2 if len(ttc.fonts) > 2 else 0
     except Exception:
         return 2
+    finally:
+        if ttc is not None:
+            try:
+                ttc.close()
+            except Exception:
+                pass

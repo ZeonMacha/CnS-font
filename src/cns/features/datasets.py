@@ -25,6 +25,24 @@ from cns.fonts.extractors import HBOutlineExtractor, SkipProOutlineExtractor
 from cns.geometry.raster import rasterize_cmds
 from cns.geometry.sdf import mask_to_normalized_sdf
 from cns.linguistics.ids import classify_ids_radical_group, parse_cjkvi_ids
+from cns.runtime.lineage import atomic_write_path, write_json_atomic
+
+
+def _save_npy_atomic(path: Path, arr: np.ndarray) -> None:
+    """Write a NumPy `.npy` array atomically via unique sibling temp file + `os.replace`."""
+    with atomic_write_path(path, suffix=".npy.tmp") as tmp_p:
+        with tmp_p.open("wb") as fh:
+            np.save(fh, arr)
+
+
+def _rand_uniform(low: float, high: float) -> float:
+    """Draw a scalar uniform random number via PyTorch RNG (uniquely seeded per DataLoader worker)."""
+    return float(low + (high - low) * torch.rand((), dtype=torch.float64).item())
+
+
+def _rand_unit() -> float:
+    """Draw U[0, 1) via PyTorch RNG (safe across multi-worker forked DataLoaders)."""
+    return float(torch.rand((), dtype=torch.float64).item())
 
 UNIFIED_HOLDOUT_28: Set[str] = set("志洳菜嘉改栅畴逡红语银饭伞丌习乡卫专书东言直令骨微道龙丝")
 
@@ -106,7 +124,8 @@ class FullGlyphDataset(Dataset):
         self.meta_p = self.cache_dir / f"meta_{tag}.json"
 
         if use_cache and self.in_p.exists() and self.tg_p.exists() and self.meta_p.exists():
-            self._load_cache()
+            if not self._load_cache():
+                self._build_cache()
         else:
             self._build_cache()
 
@@ -129,12 +148,17 @@ class FullGlyphDataset(Dataset):
         inputs_i8 = np.empty((n, 4, self.canvas_size, self.canvas_size), dtype=np.int8)
         targets_i8 = np.empty((n, 1, self.canvas_size, self.canvas_size), dtype=np.int8)
         tls = threading.local()
+        opened_sk: List[SkipProOutlineExtractor] = []
+        opened_lock = threading.Lock()
 
         def _worker(item: Tuple[int, str]) -> Tuple[int, np.ndarray, np.ndarray]:
             i, ch = item
             if not hasattr(tls, "snL"):
                 tls.snL = HBOutlineExtractor(self.noto_sans, ttc_index=0, weight=self.noto_weight)
-                tls.sk = SkipProOutlineExtractor(self.skip_otf)
+                sk_ext = SkipProOutlineExtractor(self.skip_otf)
+                tls.sk = sk_ext
+                with opened_lock:
+                    opened_sk.append(sk_ext)
 
             c_l = tls.snL.get_gid_and_cmds(ch, "ja")[1]
             sl, dtu, c2, s2 = build_deskinned_channels(
@@ -165,37 +189,61 @@ class FullGlyphDataset(Dataset):
             )
 
         workers = min(10, max(4, os.cpu_count() or 8))
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            for i, xi, yi in tqdm(
-                ex.map(_worker, enumerate(target_chars)),
-                total=n,
-                desc=f"Cache ({self.split})",
-                mininterval=5.0,
-            ):
-                inputs_i8[i] = xi
-                targets_i8[i] = yi
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                for i, xi, yi in tqdm(
+                    ex.map(_worker, enumerate(target_chars)),
+                    total=n,
+                    desc=f"Cache ({self.split})",
+                    mininterval=5.0,
+                ):
+                    inputs_i8[i] = xi
+                    targets_i8[i] = yi
+        finally:
+            for sk_ext in opened_sk:
+                sk_ext.close()
 
-        np.save(self.in_p, inputs_i8)
-        np.save(self.tg_p, targets_i8)
+        _save_npy_atomic(self.in_p, inputs_i8)
+        _save_npy_atomic(self.tg_p, targets_i8)
         meta = {
             "split": self.split,
             "n_chars": n,
             "canvas_size": self.canvas_size,
+            "padding": self.padding,
+            "trunc_px": self.trunc_px,
             "noto_sans": self.noto_sans.name,
             "noto_weight": self.noto_weight,
             "chars": target_chars,
             "holdout": sorted(self.holdout),
         }
-        self.meta_p.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        write_json_atomic(self.meta_p, meta)
         self.chars = target_chars
         self.inputs_i8 = inputs_i8
         self.targets_i8 = targets_i8
 
-    def _load_cache(self) -> None:
-        self.inputs_i8 = np.load(self.in_p)
-        self.targets_i8 = np.load(self.tg_p)
-        meta = json.loads(self.meta_p.read_text(encoding="utf-8"))
-        self.chars = meta["chars"]
+    def _load_cache(self) -> bool:
+        try:
+            meta = json.loads(self.meta_p.read_text(encoding="utf-8"))
+            if meta.get("canvas_size") != self.canvas_size:
+                return False
+            if meta.get("holdout") != sorted(self.holdout):
+                return False
+            inp = np.load(self.in_p)
+            trg = np.load(self.tg_p)
+            chars = list(meta["chars"])
+            if len(chars) != len(inp) or len(chars) != len(trg):
+                return False
+            if len(chars) > 0 and (
+                inp.shape[1:] != (4, self.canvas_size, self.canvas_size)
+                or trg.shape[1:] != (1, self.canvas_size, self.canvas_size)
+            ):
+                return False
+            self.inputs_i8 = inp
+            self.targets_i8 = trg
+            self.chars = chars
+            return True
+        except Exception:
+            return False
 
     def __len__(self) -> int:
         return len(self.chars)
@@ -207,16 +255,16 @@ class FullGlyphDataset(Dataset):
         if not self.augment:
             return x, y, self.chars[idx]
 
-        dw = float(np.random.uniform(-0.08, 0.10))
+        dw = _rand_uniform(-0.08, 0.10)
         x[0] = torch.clamp(x[0] + dw, -1.0, 1.0)
 
         upem_per_px = (1000.0 + 2.0 * self.padding) / float(self.canvas_size)
         trunc_u = self.trunc_px * upem_per_px
-        r_u_new = float(np.random.uniform(32.0, 48.0))
+        r_u_new = _rand_uniform(32.0, 48.0)
         x[1] = torch.clamp(x[1] + (r_u_new - 40.0) / trunc_u, -1.0, 1.0)
 
-        if np.random.random() < 0.5:
-            angle = float(np.random.uniform(-2.0, 2.0))
+        if _rand_unit() < 0.5:
+            angle = _rand_uniform(-2.0, 2.0)
             x_sdf = _rotate_tensor(x[0:2], angle, fill=-1.0)
             x_ori = _rotate_tensor(x[2:4], angle, fill=0.0)
             rad2 = float(np.deg2rad(-2.0 * angle))
@@ -226,8 +274,8 @@ class FullGlyphDataset(Dataset):
             x = torch.cat([x_sdf, torch.stack([ori_c, ori_s], dim=0)], dim=0)
             y = _rotate_tensor(y, angle, fill=-1.0)
 
-        if np.random.random() < 0.5:
-            s = float(np.random.uniform(0.95, 1.05))
+        if _rand_unit() < 0.5:
+            s = _rand_uniform(0.95, 1.05)
             x_sdf = _scale_tensor(x[0:2], s, fill=-1.0)
             x_ori = _scale_tensor(x[2:4], s, fill=0.0)
             x = torch.cat([x_sdf, x_ori], dim=0)
@@ -301,9 +349,13 @@ class ExtraRadicalDataset:
         ids_map: Optional[Dict[str, str]] = None,
         radical_filter: Optional[Set[str]] = None,
         canvas_size: int = 256,
+        padding: float = 96.0,
+        trunc_px: Optional[float] = None,
         use_cache: bool = True,
     ) -> None:
         self.canvas_size = canvas_size
+        self.padding = float(padding)
+        self.trunc_px = float(trunc_px) if trunc_px is not None else 16.0 * (canvas_size / 256.0)
         self.chars: List[str] = []
         self.inputs_i8: np.ndarray = np.zeros((0, 4, canvas_size, canvas_size), dtype=np.int8)
         self.targets_i8: np.ndarray = np.zeros((0, 1, canvas_size, canvas_size), dtype=np.int8)
@@ -333,23 +385,50 @@ class ExtraRadicalDataset:
     ) -> None:
         if not npz_path.exists():
             raise FileNotFoundError(f"Extra NPZ dataset not found: {npz_path}")
-        data = np.load(npz_path, allow_pickle=False)
-        chars_raw = [str(c) for c in data["chars"].tolist()]
+        with np.load(npz_path, allow_pickle=False) as data:
+            if "chars" not in data:
+                raise ValueError(f"Extra NPZ missing required key 'chars': {npz_path}")
+            chars_raw = [str(c) for c in data["chars"].tolist()]
 
-        if "inputs_i8" in data:
-            inp = data["inputs_i8"].astype(np.int8)
-        else:
-            inp = np.clip(np.round(data["inputs"].astype(np.float32) * 127.0), -127, 127).astype(np.int8)
+            if "inputs_i8" in data:
+                inp = data["inputs_i8"].astype(np.int8)
+            elif "inputs" in data:
+                inp = np.clip(np.round(data["inputs"].astype(np.float32) * 127.0), -127, 127).astype(np.int8)
+            else:
+                raise ValueError(f"Extra NPZ missing 'inputs_i8' / 'inputs': {npz_path}")
 
-        if "targets_i8" in data:
-            trg = data["targets_i8"].astype(np.int8)
-        else:
-            t_f = data["targets"].astype(np.float32)
-            if t_f.ndim == 3:
-                t_f = t_f[:, None, :, :]
-            trg = np.clip(np.round(t_f * 127.0), -127, 127).astype(np.int8)
+            if "targets_i8" in data:
+                trg = data["targets_i8"].astype(np.int8)
+            elif "targets" in data:
+                t_f = data["targets"].astype(np.float32)
+                trg = np.clip(np.round(t_f * 127.0), -127, 127).astype(np.int8)
+            else:
+                raise ValueError(f"Extra NPZ missing 'targets_i8' / 'targets': {npz_path}")
 
-        wts = data["weights"].astype(np.float32) if "weights" in data else np.ones(len(chars_raw), dtype=np.float32)
+            if trg.ndim == 3:
+                trg = trg[:, None, :, :]
+
+            if len(chars_raw) > 0:
+                if inp.ndim != 4 or inp.shape[1] < 4 or inp.shape[2:] != (self.canvas_size, self.canvas_size):
+                    raise ValueError(
+                        f"Extra NPZ inputs shape {inp.shape} incompatible with canvas_size={self.canvas_size} (need [N, >=4, S, S])"
+                    )
+                if trg.ndim != 4 or trg.shape[1] != 1 or trg.shape[2:] != (self.canvas_size, self.canvas_size):
+                    raise ValueError(
+                        f"Extra NPZ targets shape {trg.shape} incompatible with canvas_size={self.canvas_size} (need [N, 1, S, S])"
+                    )
+                if inp.shape[0] != len(chars_raw) or trg.shape[0] != len(chars_raw):
+                    raise ValueError(
+                        f"Extra NPZ length mismatch: chars={len(chars_raw)}, inputs={inp.shape[0]}, targets={trg.shape[0]}"
+                    )
+
+            wts = (
+                data["weights"].astype(np.float32)
+                if "weights" in data
+                else np.ones(len(chars_raw), dtype=np.float32)
+            )
+            if len(wts) != len(chars_raw):
+                raise ValueError(f"Extra NPZ weights length ({len(wts)}) != chars length ({len(chars_raw)})")
 
         if radical_filter and ids_map:
             keep_idx = [
@@ -392,13 +471,24 @@ class ExtraRadicalDataset:
         expected_rf = sorted(radical_filter) if radical_filter else None
 
         if use_cache and in_p.exists() and tg_p.exists() and meta_p.exists():
-            meta = json.loads(meta_p.read_text(encoding="utf-8"))
-            if meta.get("radical_filter") == expected_rf and meta.get("noto_weight") == noto_weight:
-                self.inputs_i8 = np.load(in_p)
-                self.targets_i8 = np.load(tg_p)
-                self.chars = meta["chars"]
-                self.conf_weights = np.ones(len(self.chars), dtype=np.float32)
-                return
+            try:
+                meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                if (
+                    meta.get("radical_filter") == expected_rf
+                    and meta.get("noto_weight") == noto_weight
+                    and meta.get("canvas_size") == self.canvas_size
+                ):
+                    inp = np.load(in_p)
+                    trg = np.load(tg_p)
+                    chars = list(meta["chars"])
+                    if len(chars) == len(inp) == len(trg):
+                        self.inputs_i8 = inp
+                        self.targets_i8 = trg
+                        self.chars = chars
+                        self.conf_weights = np.ones(len(self.chars), dtype=np.float32)
+                        return
+            except Exception:
+                pass
 
         with SkipProOutlineExtractor(target_otf) as ext:
             all_cjk = sorted(chr(cp) for cp in ext.cmap if 0x4E00 <= cp <= 0x9FFF)
@@ -413,18 +503,24 @@ class ExtraRadicalDataset:
         inputs_i8 = np.empty((n, 4, self.canvas_size, self.canvas_size), dtype=np.int8)
         targets_i8 = np.empty((n, 1, self.canvas_size, self.canvas_size), dtype=np.int8)
         ttc_idx = 0 if noto_lang == "ja" else find_sc_ttc_index(noto_sans)
-        trunc_px = 16.0
+        trunc_px = self.trunc_px
+        padding = self.padding
         tls = threading.local()
+        opened_tg: List[SkipProOutlineExtractor] = []
+        opened_lock = threading.Lock()
 
         def _worker(item: Tuple[int, str]) -> Tuple[int, np.ndarray, np.ndarray]:
             i, ch = item
             if not hasattr(tls, "sn"):
                 tls.sn = HBOutlineExtractor(noto_sans, ttc_index=ttc_idx, weight=noto_weight)
-                tls.tg = SkipProOutlineExtractor(target_otf)
+                tg_ext = SkipProOutlineExtractor(target_otf)
+                tls.tg = tg_ext
+                with opened_lock:
+                    opened_tg.append(tg_ext)
 
             c_ref = tls.sn.get_gid_and_cmds(ch, noto_lang)[1]
             sl, dtu, c2, s2 = build_deskinned_channels(
-                c_ref, canvas_size=self.canvas_size, padding=96.0, trunc_px=trunc_px
+                c_ref, canvas_size=self.canvas_size, padding=padding, trunc_px=trunc_px
             )
             x_f = pack_input_tensor(
                 sl,
@@ -433,14 +529,14 @@ class ExtraRadicalDataset:
                 s2,
                 uniform_half_width_u=40.0,
                 canvas_size=self.canvas_size,
-                padding=96.0,
+                padding=padding,
                 trunc_px=trunc_px,
             )
             c_tg = tls.tg.get_cmds(ch)
             if not c_tg:
                 y_f = np.full((1, self.canvas_size, self.canvas_size), -1.0, dtype=np.float32)
             else:
-                m_tg = rasterize_cmds(c_tg, canvas_size=self.canvas_size * 2, padding=96.0)
+                m_tg = rasterize_cmds(c_tg, canvas_size=self.canvas_size * 2, padding=padding)
                 y_f = mask_to_normalized_sdf(m_tg, self.canvas_size, trunc_px=trunc_px)[None, :, :]
             return (
                 i,
@@ -449,18 +545,22 @@ class ExtraRadicalDataset:
             )
 
         workers = min(10, max(4, os.cpu_count() or 8))
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            for i, xi, yi in tqdm(
-                ex.map(_worker, enumerate(target_chars)),
-                total=n,
-                desc="Extra Cache",
-                mininterval=5.0,
-            ):
-                inputs_i8[i] = xi
-                targets_i8[i] = yi
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                for i, xi, yi in tqdm(
+                    ex.map(_worker, enumerate(target_chars)),
+                    total=n,
+                    desc="Extra Cache",
+                    mininterval=5.0,
+                ):
+                    inputs_i8[i] = xi
+                    targets_i8[i] = yi
+        finally:
+            for tg_ext in opened_tg:
+                tg_ext.close()
 
-        np.save(in_p, inputs_i8)
-        np.save(tg_p, targets_i8)
+        _save_npy_atomic(in_p, inputs_i8)
+        _save_npy_atomic(tg_p, targets_i8)
         meta = {
             "target_otf": target_otf.name,
             "noto_sans": noto_sans.name,
@@ -469,9 +569,11 @@ class ExtraRadicalDataset:
             "radical_filter": expected_rf,
             "n_chars": n,
             "canvas_size": self.canvas_size,
+            "padding": padding,
+            "trunc_px": trunc_px,
             "chars": target_chars,
         }
-        meta_p.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        write_json_atomic(meta_p, meta)
         self.chars = target_chars
         self.inputs_i8 = inputs_i8
         self.targets_i8 = targets_i8
@@ -495,9 +597,13 @@ class DualGlyphDataset(Dataset):
         ids_map: Optional[Dict[str, str]] = None,
         use_radical_mask: bool = False,
         canvas_size: int = 256,
+        padding: float = 96.0,
+        trunc_px: Optional[float] = None,
         augment: bool = True,
     ) -> None:
         self.canvas_size = canvas_size
+        self.padding = float(padding)
+        self.trunc_px = float(trunc_px) if trunc_px is not None else 16.0 * (canvas_size / 256.0)
         self.augment = augment
         self.use_radical_mask = use_radical_mask
         self.ids_map = ids_map or {}
@@ -550,16 +656,16 @@ class DualGlyphDataset(Dataset):
         if not self.augment:
             return x, y, ch, sw, src_id
 
-        dw = float(np.random.uniform(-0.08, 0.10))
+        dw = _rand_uniform(-0.08, 0.10)
         x[0] = torch.clamp(x[0] + dw, -1.0, 1.0)
 
-        upem_per_px = (1000.0 + 2.0 * 96.0) / float(self.canvas_size)
-        trunc_u = 16.0 * upem_per_px
-        r_u_new = float(np.random.uniform(32.0, 48.0))
+        upem_per_px = (1000.0 + 2.0 * self.padding) / float(self.canvas_size)
+        trunc_u = self.trunc_px * upem_per_px
+        r_u_new = _rand_uniform(32.0, 48.0)
         x[1] = torch.clamp(x[1] + (r_u_new - 40.0) / trunc_u, -1.0, 1.0)
 
-        if np.random.random() < 0.5:
-            angle = float(np.random.uniform(-2.0, 2.0))
+        if _rand_unit() < 0.5:
+            angle = _rand_uniform(-2.0, 2.0)
             x_sdf = _rotate_tensor(x[0:2], angle, fill=-1.0)
             x_ori = _rotate_tensor(x[2:4], angle, fill=0.0)
             rad2 = float(np.deg2rad(-2.0 * angle))
@@ -572,8 +678,8 @@ class DualGlyphDataset(Dataset):
             x = torch.cat(parts, dim=0)
             y = _rotate_tensor(y, angle, fill=-1.0)
 
-        if np.random.random() < 0.5:
-            s = float(np.random.uniform(0.95, 1.05))
+        if _rand_unit() < 0.5:
+            s = _rand_uniform(0.95, 1.05)
             x_sdf = _scale_tensor(x[0:2], s, fill=-1.0)
             x_ori = _scale_tensor(x[2:4], s, fill=0.0)
             parts = [x_sdf, x_ori]
@@ -672,12 +778,16 @@ def create_dataloaders(
                 primary_cache_dir = Path(cache_dir) / f"holdout_{short_set_hash(holdout)}"
                 break
 
+    trunc_px = 16.0 * (canvas_size / 256.0)
+    pin_mem = torch.cuda.is_available()
+
     primary_train = FullGlyphDataset(
         skip_otf,
         noto_sans,
         primary_cache_dir,
         noto_weight=noto_weight,
         canvas_size=canvas_size,
+        trunc_px=trunc_px,
         holdout_chars=holdout,
         split="train",
         augment=False,
@@ -688,6 +798,7 @@ def create_dataloaders(
         primary_cache_dir,
         noto_weight=noto_weight,
         canvas_size=canvas_size,
+        trunc_px=trunc_px,
         holdout_chars=holdout,
         split="val",
         augment=False,
@@ -747,7 +858,7 @@ def create_dataloaders(
                     batch_size=min(batch_size, max(len(val_extra_ds), 1)),
                     shuffle=False,
                     num_workers=0,
-                    pin_memory=True,
+                    pin_memory=pin_mem,
                 )
 
     train_ds = DualGlyphDataset(
@@ -762,6 +873,7 @@ def create_dataloaders(
         ids_map=ids_map,
         use_radical_mask=use_radical_mask,
         canvas_size=canvas_size,
+        trunc_px=trunc_px,
         augment=True,
     )
     val_ds = DualGlyphDataset(
@@ -771,8 +883,12 @@ def create_dataloaders(
         ids_map=ids_map,
         use_radical_mask=use_radical_mask,
         canvas_size=canvas_size,
+        trunc_px=trunc_px,
         augment=False,
     )
+
+    if len(train_ds) == 0:
+        raise ValueError("Training dataset is empty after holdout split.")
 
     weights = build_stratified_weights(
         train_ds,
@@ -785,17 +901,17 @@ def create_dataloaders(
 
     train_loader = DataLoader(
         train_ds,
-        batch_size=batch_size,
+        batch_size=min(batch_size, len(train_ds)),
         sampler=sampler,
         num_workers=num_workers,
-        pin_memory=True,
-        drop_last=True,
+        pin_memory=pin_mem,
+        drop_last=(len(train_ds) >= batch_size),
     )
     val_loader = DataLoader(
         val_ds,
         batch_size=min(batch_size, max(len(val_ds), 1)),
         shuffle=False,
         num_workers=0,
-        pin_memory=True,
+        pin_memory=pin_mem,
     )
     return train_ds, train_loader, val_ds, val_loader, val_extra_loader, ids_map

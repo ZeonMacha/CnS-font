@@ -18,6 +18,7 @@ QA_UPX = (1000.0 + 2.0 * QA_PADDING) / float(QA_CANVAS)
 class QAConfig:
     canvas_size: int = QA_CANVAS
     padding: float = QA_PADDING
+    trunc_px: float = 16.0
     phantom_max_area_u2: float = 1500.0
     phantom_max_overlap: float = 0.30
     extra_stroke_min_area_u2: float = 1500.0

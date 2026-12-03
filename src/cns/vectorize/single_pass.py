@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from dataclasses import dataclass, replace as dc_replace
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -635,17 +635,17 @@ def _snap_axis(segs: List[Seg], prm: VecParams, st: VecStats) -> None:
         s.p3 = s.p3.copy()
         s.p3[ax] = m
         prev.p3 = s.p0.copy()
-        if prev.kind == "C":
+        if prev.kind == "C" and prev.c2 is not None:
             prev.c2 = prev.c2.copy()
             prev.c2[ax] += d0
         nxt.p0 = s.p3.copy()
-        if nxt.kind == "C":
+        if nxt.kind == "C" and nxt.c1 is not None:
             nxt.c1 = nxt.c1.copy()
             nxt.c1[ax] += d3
         u = _unit(s.p3 - s.p0)
-        if prev.kind == "C" and s.smooth_start:
+        if prev.kind == "C" and prev.c2 is not None and s.smooth_start:
             prev.c2 = s.p0 - float(np.linalg.norm(s.p0 - prev.c2)) * u
-        if nxt.kind == "C" and s.smooth_end:
+        if nxt.kind == "C" and nxt.c1 is not None and s.smooth_end:
             nxt.c1 = s.p3 + float(np.linalg.norm(nxt.c1 - s.p3)) * u
         st.axis_snapped += 1
 
@@ -748,7 +748,9 @@ def sdf_iso_contours_upem(
     ascender: float = ASC,
 ) -> List[np.ndarray]:
     """Sub-pixel zero-level contours of a `[-1, 1]` SDF (`+` inside) mapped to UPEM (y up)."""
-    s = sdf.astype(np.float32, copy=True)
+    s = np.asarray(sdf, dtype=np.float32).copy()
+    if s.ndim != 2 or min(s.shape) < 2:
+        raise ValueError(f"Expected 2D SDF array with shape >= (2, 2), got {s.shape}")
     n_in = s.shape[0]
     upx = (1000.0 + 2.0 * padding) / float(n_in)
     bc = int(getattr(prm, "border_clear_px", 0))
@@ -855,8 +857,12 @@ def polylines_to_cmds(
         if not segs:
             continue
         segs = _absorb_fillets(segs, prm, closed=True)
+        if not segs:
+            continue
         _snap_axis(segs, prm, st_c)
         samp = _sample_segs(segs)
+        if len(samp) < 3:
+            continue
         dv, _ = cKDTree(samp).query(p)
         if prm.smooth_iters > 0 and (
             float(np.percentile(dv, 95)) > prm.verify_tol_u * 0.85
@@ -867,11 +873,13 @@ def polylines_to_cmds(
             segs2 = _fit_closed(p, prm, st_c2, 0)
             if segs2:
                 segs2 = _absorb_fillets(segs2, prm, closed=True)
+            if segs2:
                 _snap_axis(segs2, prm, st_c2)
                 samp2 = _sample_segs(segs2)
-                dv2, _ = cKDTree(samp2).query(p)
-                if float(dv2.max()) < float(dv.max()):
-                    segs, dv, st_c = segs2, dv2, st_c2
+                if len(samp2) >= 3:
+                    dv2, _ = cKDTree(samp2).query(p)
+                    if float(dv2.max()) < float(dv.max()):
+                        segs, samp, dv, st_c = segs2, samp2, dv2, st_c2
         c_cmds = _segs_to_cmds(segs, prm.integer_coords)
         if len(c_cmds) <= 2 or abs(signed_area(samp)) < 5.0:
             st.dropped_specks += 1
@@ -984,8 +992,18 @@ class SinglePassVectorizer:
         *,
         padding: float = PAD_U,
         ascender: float = ASC,
+        **param_overrides: Any,
     ) -> None:
-        self.params = params or VecParams()
+        base_params = dc_replace(params) if params is not None else VecParams()
+        if param_overrides:
+            valid_fields = set(VecParams.__dataclass_fields__.keys())
+            unknown = set(param_overrides) - valid_fields
+            if unknown:
+                raise TypeError(
+                    f"SinglePassVectorizer got unexpected VecParams keyword(s): {sorted(unknown)}"
+                )
+            base_params = dc_replace(base_params, **param_overrides)
+        self.params = base_params
         self.padding = padding
         self.ascender = ascender
 

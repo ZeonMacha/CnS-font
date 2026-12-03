@@ -116,8 +116,8 @@ class GlobalGlyphLossV46(nn.Module):
         self.register_buffer("dyy", dyy.view(1, 1, 3, 3))
 
     def _spatial_grad(self, sdf: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        gx = F.conv2d(sdf, self.sobel_x.to(dtype=sdf.dtype), padding=1)
-        gy = F.conv2d(sdf, self.sobel_y.to(dtype=sdf.dtype), padding=1)
+        gx = F.conv2d(sdf, self.sobel_x.to(device=sdf.device, dtype=sdf.dtype), padding=1)
+        gy = F.conv2d(sdf, self.sobel_y.to(device=sdf.device, dtype=sdf.dtype), padding=1)
         return gx, gy
 
     @staticmethod
@@ -137,10 +137,14 @@ class GlobalGlyphLossV46(nn.Module):
         pred_logvar: Optional[torch.Tensor] = None,
         sample_weight: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
-        crop = 4
-        p = pred_sdf[:, :, crop:-crop, crop:-crop]
-        t = target_sdf[:, :, crop:-crop, crop:-crop]
-        f = flow_px[:, :, crop:-crop, crop:-crop]
+        h_in, w_in = pred_sdf.size(2), pred_sdf.size(3)
+        crop = 4 if (h_in > 8 and w_in > 8) else 0
+        if crop > 0:
+            p = pred_sdf[:, :, crop:-crop, crop:-crop]
+            t = target_sdf[:, :, crop:-crop, crop:-crop]
+            f = flow_px[:, :, crop:-crop, crop:-crop]
+        else:
+            p, t, f = pred_sdf, target_sdf, flow_px
 
         if sample_weight is not None:
             sw = sample_weight.to(device=p.device, dtype=torch.float32).clamp_min(1e-4)
@@ -152,16 +156,19 @@ class GlobalGlyphLossV46(nn.Module):
 
         p_full32 = pred_sdf.float()
         t_full32 = target_sdf.float()
-        border_mask = torch.ones((1, 1, p_full32.size(2), p_full32.size(3)), device=p.device, dtype=torch.float32)
-        border_mask[:, :, crop:-crop, crop:-crop] = 0.0
-        border_err = (p_full32 - t_full32).abs() + 4.0 * F.relu(p_full32 + 0.50)
-        per_border = (border_mask * border_err).sum(dim=(1, 2, 3)) / border_mask.sum().clamp_min(1.0)
-        loss_border = self.border_weight * self._weighted_batch_mean(per_border, sw_norm)
+        if crop > 0:
+            border_mask = torch.ones((1, 1, h_in, w_in), device=p.device, dtype=torch.float32)
+            border_mask[:, :, crop:-crop, crop:-crop] = 0.0
+            border_err = (p_full32 - t_full32).abs() + 4.0 * F.relu(p_full32 + 0.50)
+            per_border = (border_mask * border_err).sum(dim=(1, 2, 3)) / border_mask.sum().clamp_min(1.0)
+            loss_border = self.border_weight * self._weighted_batch_mean(per_border, sw_norm)
+        else:
+            loss_border = torch.zeros((), device=p.device, dtype=torch.float32)
 
         p32 = p.float()
         t32 = t.float()
-        txx32 = F.conv2d(t32, self.dxx, padding=1)
-        tyy32 = F.conv2d(t32, self.dyy, padding=1)
+        txx32 = F.conv2d(t32, self.dxx.to(device=t32.device, dtype=t32.dtype), padding=1)
+        tyy32 = F.conv2d(t32, self.dyy.to(device=t32.device, dtype=t32.dtype), padding=1)
         t_curv32 = txx32.abs() + tyy32.abs()
         lap_t32 = txx32 + tyy32
 
@@ -260,7 +267,8 @@ class GlobalGlyphLossV46(nn.Module):
         loss_curv_tv = tv_kx + tv_ky
 
         if pred_logvar is not None and self.uncert_weight > 0.0:
-            lv = pred_logvar[:, :, crop:-crop, crop:-crop].float().clamp(-6.0, 2.0)
+            lv_raw = pred_logvar[:, :, crop:-crop, crop:-crop] if crop > 0 else pred_logvar
+            lv = lv_raw.float().clamp(-6.0, 2.0)
             abs_err_det = (p32 - t32).abs().detach().clamp_min(1e-4)
             u_mask = (t32.abs() < 0.45).float()
             if sw4 is not None:

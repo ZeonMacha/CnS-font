@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from typing import Dict, List, Optional, Protocol, Sequence, Tuple
 
 import cv2
@@ -42,24 +43,26 @@ class StructuralGateV3:
         self.padding = padding
         self.tau_diff_upem = tau_diff_upem
         self._ref_cache: Dict[str, Tuple[List[DrawCmd], CleanSkeleton, Optional[CleanSkeleton]]] = {}
+        self._lock = threading.RLock()
 
     def get_ref_bundle(
         self, ch: str
     ) -> Optional[Tuple[List[DrawCmd], CleanSkeleton, Optional[CleanSkeleton]]]:
-        if ch in self._ref_cache:
-            return self._ref_cache[ch]
-        cs = self.sn_sc.get_cmds(ch, unioned=False)
-        if not cs:
-            return None
-        skel_sc = extract_clean_skeleton(cs, self.canvas_size, self.padding)
-        cj = self.sn_jp.get_cmds(ch, unioned=False)
-        skel_jp: Optional[CleanSkeleton] = None
-        if cj:
-            cj_aligned = align_cmds_to_bbox(cj, cs)
-            skel_jp = extract_clean_skeleton(cj_aligned, self.canvas_size, self.padding)
-        bundle = (cs, skel_sc, skel_jp)
-        self._ref_cache[ch] = bundle
-        return bundle
+        with self._lock:
+            if ch in self._ref_cache:
+                return self._ref_cache[ch]
+            cs = self.sn_sc.get_cmds(ch, unioned=False)
+            if not cs:
+                return None
+            skel_sc = extract_clean_skeleton(cs, self.canvas_size, self.padding)
+            cj = self.sn_jp.get_cmds(ch, unioned=False)
+            skel_jp: Optional[CleanSkeleton] = None
+            if cj:
+                cj_aligned = align_cmds_to_bbox(cj, cs)
+                skel_jp = extract_clean_skeleton(cj_aligned, self.canvas_size, self.padding)
+            bundle = (cs, skel_sc, skel_jp)
+            self._ref_cache[ch] = bundle
+            return bundle
 
     @staticmethod
     def _quadrant_fractions(skel: np.ndarray) -> np.ndarray:
@@ -831,7 +834,14 @@ def compute_sdf_confidence(
         "sdf_uncert_mean": 0.0,
     }
     if pred_logvar_2d is not None:
-        lv = np.clip(pred_logvar_2d.astype(np.float32), -6.0, 2.0)
+        lv_raw = np.asarray(pred_logvar_2d, dtype=np.float32)
+        if lv_raw.ndim == 3 and lv_raw.shape[0] == 1:
+            lv_raw = lv_raw[0]
+        if lv_raw.shape != s.shape:
+            raise ValueError(
+                f"pred_logvar_2d shape {lv_raw.shape} does not match sdf_2d shape {s.shape}"
+            )
+        lv = np.clip(lv_raw, -6.0, 2.0)
         if near_zero.any():
             out["sdf_uncert_mean"] = round(float(np.exp(lv[near_zero]).mean()), 4)
     return out
@@ -858,7 +868,7 @@ def evaluate_qa_cpu_parts(
     dev_hint = precomputed_sdf_dev if (n_rep == 0 and precomputed_sdf_dev is not None) else None
     vec_q = compute_vector_quality(cmds_use, sdf_2d=sdf_2d, precomputed_sdf_dev=dev_hint)
     sdf_q = (
-        compute_sdf_confidence(sdf_2d, pred_logvar_2d=pred_logvar_2d)
+        compute_sdf_confidence(sdf_2d, pred_logvar_2d=pred_logvar_2d, trunc_px=cfg.trunc_px)
         if sdf_2d is not None
         else {"sdf_fog_ratio": 0.0, "sdf_fog_area_ratio": 0.0, "sdf_uncert_mean": 0.0}
     )

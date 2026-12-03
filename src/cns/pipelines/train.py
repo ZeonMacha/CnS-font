@@ -16,6 +16,7 @@ from cns.linguistics.ids import classify_ids_radical_group
 from cns.losses.sdf_losses import GlobalGlyphLossV46, compute_sdf_fog_ratio
 from cns.models.checkpoint import CheckpointMeta, extract_checkpoint_payload, save_checkpoint
 from cns.models.transformer_v46 import GlobalGlyphTransformerV46, load_v45_weights_into_v46
+from cns.runtime.lineage import write_json_atomic
 
 
 @torch.no_grad()
@@ -29,48 +30,50 @@ def evaluate_holdout(
     trunc_px: float = 16.0,
 ) -> Dict[str, object]:
     """Evaluate SDF L1, binary IoU, fog ratio, and mean predicted uncertainty."""
+    was_training = model.training
     model.eval()
     l1_sum, iou_sum, fog_sum, unc_sum, n_tot = 0.0, 0.0, 0.0, 0.0, 0
     grp_stats: Dict[str, Dict[str, float]] = defaultdict(lambda: {"l1": 0.0, "iou": 0.0, "fog": 0.0, "n": 0.0})
 
-    for batch in val_loader:
-        x, y, chars, _, _ = batch
-        x = x.to(device, non_blocking=True)
-        y = y.to(device, non_blocking=True)
-        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-            pred, _, logvar = model(x, return_uncertainty=True)
-        p = pred.float()
-        t = y.float()
-        lv = logvar.float()
+    try:
+        for batch in val_loader:
+            x, y, chars, _, _ = batch
+            x = x.to(device, non_blocking=True)
+            y = y.to(device, non_blocking=True)
+            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                pred, _, logvar = model(x, return_uncertainty=True)
+            p = pred.float()
+            t = y.float()
+            lv = logvar.float()
 
-        l1_per = (p - t).abs().mean(dim=(1, 2, 3))
-        pm = p > 0.0
-        tm = t > 0.0
-        inter = (pm & tm).float().sum(dim=(1, 2, 3))
-        union = (pm | tm).float().sum(dim=(1, 2, 3)).clamp_min(1.0)
-        iou_per = inter / union
-        fog_per = compute_sdf_fog_ratio(p, trunc_px=trunc_px)
-        near_zero = (t.abs() < 0.25).float()
-        unc_per = (near_zero * torch.exp(lv)).sum(dim=(1, 2, 3)) / near_zero.sum(dim=(1, 2, 3)).clamp_min(1.0)
+            l1_per = (p - t).abs().mean(dim=(1, 2, 3))
+            pm = p > 0.0
+            tm = t > 0.0
+            inter = (pm & tm).float().sum(dim=(1, 2, 3))
+            union = (pm | tm).float().sum(dim=(1, 2, 3)).clamp_min(1.0)
+            iou_per = inter / union
+            fog_per = compute_sdf_fog_ratio(p, trunc_px=trunc_px)
+            near_zero = (t.abs() < 0.25).float()
+            unc_per = (near_zero * torch.exp(lv)).sum(dim=(1, 2, 3)) / near_zero.sum(dim=(1, 2, 3)).clamp_min(1.0)
 
-        for i, ch in enumerate(chars):
-            l1_v = float(l1_per[i])
-            iou_v = float(iou_per[i])
-            fog_v = float(fog_per[i])
-            unc_v = float(unc_per[i])
-            l1_sum += l1_v
-            iou_sum += iou_v
-            fog_sum += fog_v
-            unc_sum += unc_v
-            n_tot += 1
+            for i, ch in enumerate(chars):
+                l1_v = float(l1_per[i])
+                iou_v = float(iou_per[i])
+                fog_v = float(fog_per[i])
+                unc_v = float(unc_per[i])
+                l1_sum += l1_v
+                iou_sum += iou_v
+                fog_sum += fog_v
+                unc_sum += unc_v
+                n_tot += 1
 
-            g = classify_ids_radical_group(ch, ids_map)
-            grp_stats[g]["l1"] += l1_v
-            grp_stats[g]["iou"] += iou_v
-            grp_stats[g]["fog"] += fog_v
-            grp_stats[g]["n"] += 1.0
-
-    model.train()
+                g = classify_ids_radical_group(ch, ids_map)
+                grp_stats[g]["l1"] += l1_v
+                grp_stats[g]["iou"] += iou_v
+                grp_stats[g]["fog"] += fog_v
+                grp_stats[g]["n"] += 1.0
+    finally:
+        model.train(was_training)
     if n_tot == 0:
         return {"val_sdf_l1": 0.0, "val_iou": 0.0, "val_fog": 0.0, "val_unc": 0.0, "val_n": 0, "val_by_group": {}}
 
@@ -105,13 +108,14 @@ def test_vram(
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     in_ch = 5 if use_radical_mask else 4
+    trunc_px = 16.0 * (canvas_size / 256.0)
     model = GlobalGlyphTransformerV46(
         in_channels=in_ch,
         use_radical_mask=use_radical_mask,
         canvas_size=canvas_size,
         use_local_attn_32=use_local_attn_32,
     ).to(device)
-    criterion = GlobalGlyphLossV46().to(device)
+    criterion = GlobalGlyphLossV46(trunc_px=trunc_px).to(device)
 
     x = torch.randn(batch_size, in_ch, canvas_size, canvas_size, device=device)
     y = torch.randn(batch_size, 1, canvas_size, canvas_size, device=device).clamp(-1.0, 1.0)
@@ -152,12 +156,14 @@ def _run_epoch(
     amp_dtype: torch.dtype,
     grad_clip: float,
     log_every: int = 0,
+    scaler: Optional[torch.amp.GradScaler] = None,
 ) -> Dict[str, float]:
     model.train()
     acc: Dict[str, float] = {}
     steps = len(train_loader)
     n_extra_draws = 0
     n_total_draws = 0
+    use_scaler = scaler is not None and scaler.is_enabled()
     for step, (x, y, _, sw, src_id) in enumerate(train_loader, start=1):
         x = x.to(device, non_blocking=True)
         y = y.to(device, non_blocking=True)
@@ -169,9 +175,16 @@ def _run_epoch(
         with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             pred, flow, logvar = model(x, return_uncertainty=True)
             loss, m = criterion(pred, y, flow, pred_logvar=logvar, sample_weight=sw_t)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(trainable_params, grad_clip)
-        optimizer.step()
+        if use_scaler and scaler is not None:
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(trainable_params, grad_clip)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(trainable_params, grad_clip)
+            optimizer.step()
         scheduler.step()
         for k, v in m.items():
             acc[k] = acc.get(k, 0.0) + float(v)
@@ -293,12 +306,19 @@ def run_training(
         extra_val_ratio=extra_val_ratio,
     )
     steps_per_epoch = len(train_loader)
+    if steps_per_epoch == 0:
+        raise ValueError(
+            f"train_loader has 0 batches (dataset size={len(train_ds)}, batch_size={batch_size})."
+        )
+    trunc_px = 16.0 * (canvas_size / 256.0)
     criterion = GlobalGlyphLossV46(
         gap_boost=gap_boost,
         border_weight=border_weight,
         fog_weight=fog_weight,
         uncert_weight=uncert_weight,
+        trunc_px=trunc_px,
     ).to(device)
+    scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
 
     ckpt_meta = CheckpointMeta(
         arch="transformer_v46",
@@ -306,8 +326,11 @@ def run_training(
         use_radical_mask=use_radical_mask,
         use_local_attn_32=use_local_attn_32,
         canvas_size=canvas_size,
+        d_model=d_model,
+        n_heads=n_heads,
+        n_transformer_layers=n_transformer_layers,
         padding=96.0,
-        trunc_px=16.0 * (canvas_size / 256.0),
+        trunc_px=trunc_px,
         max_shift_px=max_shift_px,
         noto_weight=noto_weight,
         noto_font=noto_sans.name,
@@ -339,11 +362,15 @@ def run_training(
             t0 = time.time()
             avg_m = _run_epoch(
                 model, train_loader, criterion, opt1, sched1, trainable_s1,
-                device, use_amp, amp_dtype, grad_clip, log_every=log_every,
+                device, use_amp, amp_dtype, grad_clip, log_every=log_every, scaler=scaler,
             )
-            avg_m.update(evaluate_holdout(model, val_loader, ids_map, device, use_amp, amp_dtype))
+            avg_m.update(
+                evaluate_holdout(model, val_loader, ids_map, device, use_amp, amp_dtype, trunc_px=trunc_px)
+            )
             if val_extra_loader is not None:
-                vex = evaluate_holdout(model, val_extra_loader, ids_map, device, use_amp, amp_dtype)
+                vex = evaluate_holdout(
+                    model, val_extra_loader, ids_map, device, use_amp, amp_dtype, trunc_px=trunc_px
+                )
                 avg_m["val_extra_l1"] = vex["val_sdf_l1"]
                 avg_m["val_extra_iou"] = vex["val_iou"]
                 avg_m["val_extra_fog"] = vex["val_fog"]
@@ -368,11 +395,15 @@ def run_training(
         t0 = time.time()
         avg_m = _run_epoch(
             model, train_loader, criterion, opt2, sched2, all_params,
-            device, use_amp, amp_dtype, grad_clip, log_every=log_every,
+            device, use_amp, amp_dtype, grad_clip, log_every=log_every, scaler=scaler,
         )
-        avg_m.update(evaluate_holdout(model, val_loader, ids_map, device, use_amp, amp_dtype))
+        avg_m.update(
+            evaluate_holdout(model, val_loader, ids_map, device, use_amp, amp_dtype, trunc_px=trunc_px)
+        )
         if val_extra_loader is not None:
-            vex = evaluate_holdout(model, val_extra_loader, ids_map, device, use_amp, amp_dtype)
+            vex = evaluate_holdout(
+                model, val_extra_loader, ids_map, device, use_amp, amp_dtype, trunc_px=trunc_px
+            )
             avg_m["val_extra_l1"] = vex["val_sdf_l1"]
             avg_m["val_extra_iou"] = vex["val_iou"]
             avg_m["val_extra_fog"] = vex["val_fog"]
@@ -407,6 +438,5 @@ def run_training(
         "epoch_logs": epoch_logs,
         "checkpoint": str(ckpt_out),
     }
-    out_json.parent.mkdir(parents=True, exist_ok=True)
-    out_json.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_json_atomic(out_json, report)
     return report

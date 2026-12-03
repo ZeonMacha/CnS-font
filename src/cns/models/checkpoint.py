@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import sys
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -13,9 +14,31 @@ import torch
 import torch.nn as nn
 
 from cns.models.registry import build_model
+from cns.runtime.lineage import atomic_write_path
 
 CHECKPOINT_SCHEMA_VERSION = 2
 _TZ_CN = timezone(timedelta(hours=8))
+_STRUCTURAL_META_KEYS = frozenset(
+    {"arch", "in_channels", "use_radical_mask", "use_local_attn_32", "canvas_size", "d_model", "n_heads", "n_transformer_layers"}
+)
+
+
+def _to_safe_primitive(obj: Any) -> Any:
+    """Recursively convert metadata values to pure Python primitives safe for `weights_only=True`."""
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, dict):
+        return {str(k): _to_safe_primitive(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [_to_safe_primitive(v) for v in obj]
+    if hasattr(obj, "item") and callable(obj.item):
+        try:
+            return _to_safe_primitive(obj.item())
+        except Exception:
+            pass
+    return str(obj)
 
 
 @dataclass
@@ -27,6 +50,9 @@ class CheckpointMeta:
     use_radical_mask: bool = False
     use_local_attn_32: bool = True
     canvas_size: int = 256
+    d_model: int = 768
+    n_heads: int = 12
+    n_transformer_layers: int = 4
     padding: float = 96.0
     trunc_px: float = 16.0
     max_shift_px: float = 14.0
@@ -38,7 +64,7 @@ class CheckpointMeta:
     extra: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        return _to_safe_primitive(asdict(self))
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "CheckpointMeta":
@@ -64,11 +90,24 @@ def infer_meta_from_state_dict(state: Dict[str, Any]) -> CheckpointMeta:
     in_ch = int(stem_w.shape[1]) if stem_w is not None else 4
 
     canvas_size = 256
+    d_model = 768
     pos_embed = state.get("pos_enc.pos_embed")
     if pos_embed is not None and pos_embed.ndim == 3:
         grid = int(round(math.sqrt(int(pos_embed.shape[1]))))
         if grid * grid == int(pos_embed.shape[1]):
             canvas_size = grid * 16
+        d_model = int(pos_embed.shape[2])
+    elif "patch_conv.weight" in state and hasattr(state["patch_conv.weight"], "shape"):
+        d_model = int(state["patch_conv.weight"].shape[0])
+
+    layer_indices = [
+        int(m.group(1))
+        for k in state.keys()
+        for m in (re.match(r"^transformer\.layers\.(\d+)\.", k),)
+        if m is not None
+    ]
+    n_layers = (max(layer_indices) + 1) if layer_indices else 4
+    n_heads = 12 if (d_model % 12 == 0) else (8 if d_model % 8 == 0 else (4 if d_model % 4 == 0 else 1))
 
     return CheckpointMeta(
         arch="transformer_v46" if is_v46 else "transformer_v45",
@@ -76,6 +115,9 @@ def infer_meta_from_state_dict(state: Dict[str, Any]) -> CheckpointMeta:
         use_radical_mask=(in_ch >= 5),
         use_local_attn_32=has_local_attn if is_v46 else False,
         canvas_size=canvas_size,
+        d_model=d_model,
+        n_heads=n_heads,
+        n_transformer_layers=n_layers,
         padding=96.0,
         trunc_px=16.0 * (canvas_size / 256.0),
         max_shift_px=14.0,
@@ -122,26 +164,32 @@ def save_checkpoint(
 
     if meta is None:
         arch = getattr(model, "arch_name", "transformer_v46")
-        meta = CheckpointMeta(
+        meta_copy = CheckpointMeta(
             arch=arch,
             in_channels=int(getattr(model, "in_channels", 4)),
             use_radical_mask=bool(getattr(model, "use_radical_mask", False)),
             use_local_attn_32=bool(getattr(model, "use_local_attn_32", False)),
             canvas_size=int(getattr(model, "canvas_size", 256)),
+            d_model=int(getattr(model, "d_model", 768)),
+            n_heads=int(getattr(model, "n_heads", 12)),
+            n_transformer_layers=int(getattr(model, "n_transformer_layers", 4)),
             max_shift_px=float(getattr(model, "max_shift_px", 14.0)),
         )
-    if not meta.created_at:
-        meta.created_at = datetime.now(_TZ_CN).isoformat(timespec="seconds")
+    else:
+        meta_copy = CheckpointMeta.from_dict(meta.to_dict())
+    if not meta_copy.created_at:
+        meta_copy.created_at = datetime.now(_TZ_CN).isoformat(timespec="seconds")
     if extra:
-        meta.extra = {**meta.extra, **extra}
-    meta.is_legacy = False
+        meta_copy.extra = {**meta_copy.extra, **_to_safe_primitive(extra)}
+    meta_copy.is_legacy = False
 
     payload = {
         "schema_version": CHECKPOINT_SCHEMA_VERSION,
-        "meta": meta.to_dict(),
+        "meta": meta_copy.to_dict(),
         "state_dict": model.state_dict(),
     }
-    torch.save(payload, str(out_p))
+    with atomic_write_path(out_p, suffix=".pt.tmp") as tmp_p:
+        torch.save(payload, str(tmp_p))
     return out_p
 
 
@@ -173,6 +221,11 @@ def load_checkpoint(
         if not hasattr(resolved, key):
             continue
         meta_val = getattr(meta, key)
+        if key in _STRUCTURAL_META_KEYS and meta_val != user_val:
+            raise ValueError(
+                f"Cannot override structural checkpoint dimension '{key}' from {meta_val!r} to {user_val!r} "
+                f"for {Path(ckpt_path).name}: tensor shapes are fixed by saved weights."
+            )
         if not meta.is_legacy and meta_val is not None and meta_val != user_val:
             msg = (
                 f"Explicit override '{key}={user_val}' conflicts with checkpoint metadata "
@@ -183,30 +236,32 @@ def load_checkpoint(
                 warn_fn(msg)
         setattr(resolved, key, user_val)
 
-    # Keep trunc_px scaled proportionally if canvas_size changed and trunc_px was not explicitly overridden
-    if "canvas_size" in ov and "trunc_px" not in ov:
-        resolved.trunc_px = 16.0 * (resolved.canvas_size / 256.0)
-
     # Instantiate model via registry using structural dims from checkpoint weights
-    if resolved.arch == "transformer_v46":
+    if meta.arch == "transformer_v46":
         model = build_model(
             "transformer_v46",
             in_channels=meta.in_channels,
             use_radical_mask=meta.use_radical_mask,
             canvas_size=meta.canvas_size,
+            d_model=meta.d_model,
+            n_heads=meta.n_heads,
+            n_transformer_layers=meta.n_transformer_layers,
             max_shift_px=resolved.max_shift_px,
             use_local_attn_32=meta.use_local_attn_32,
         ).to(dev)
-    elif resolved.arch == "transformer_v45":
+    elif meta.arch == "transformer_v45":
         model = build_model(
             "transformer_v45",
             in_channels=meta.in_channels,
             canvas_size=meta.canvas_size,
+            d_model=meta.d_model,
+            n_heads=meta.n_heads,
+            n_transformer_layers=meta.n_transformer_layers,
             max_shift_px=resolved.max_shift_px,
         ).to(dev)
     else:
         model = build_model(
-            resolved.arch,
+            meta.arch,
             in_channels=meta.in_channels,
             canvas_size=meta.canvas_size,
             max_shift_px=resolved.max_shift_px,

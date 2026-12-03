@@ -27,7 +27,7 @@ from cns.geometry.sdf import mask_to_normalized_sdf
 from cns.linguistics.ids import classify_ids_radical_group, parse_cjkvi_ids
 from cns.linguistics.tg8105 import load_tg8105_table
 from cns.runtime.artifacts import ArtifactStore, make_semver
-from cns.runtime.lineage import git_metadata, sha256_file
+from cns.runtime.lineage import atomic_write_path, git_metadata, sha256_file, write_json_atomic
 
 SIGNATURE_VERSION = 2
 
@@ -164,27 +164,43 @@ def _merge_extra_arrays(
             "replaced": [],
         }
 
-    data = np.load(base_npz, allow_pickle=False)
-    b_chars = [str(c) for c in data["chars"].tolist()]
-    b_in = data["inputs_i8"].astype(np.int8) if "inputs_i8" in data else np.clip(
-        np.round(data["inputs"].astype(np.float32) * 127.0), -127, 127
-    ).astype(np.int8)
-    b_tg = data["targets_i8"].astype(np.int8) if "targets_i8" in data else np.clip(
-        np.round(data["targets"].astype(np.float32) * 127.0), -127, 127
-    ).astype(np.int8)
-    if b_tg.ndim == 3:
-        b_tg = b_tg[:, None, :, :]
-    b_wt = (
-        data["weights"].astype(np.float32) * float(base_loss_scale)
-        if "weights" in data
-        else np.full(len(b_chars), float(base_loss_scale), dtype=np.float32)
-    )
+    with np.load(base_npz, allow_pickle=False) as data:
+        if "chars" not in data:
+            raise ValueError(f"base_npz missing required key 'chars': {base_npz}")
+        b_chars = [str(c) for c in data["chars"].tolist()]
+        if "inputs_i8" in data:
+            b_in = data["inputs_i8"].astype(np.int8)
+        elif "inputs" in data:
+            b_in = np.clip(np.round(data["inputs"].astype(np.float32) * 127.0), -127, 127).astype(np.int8)
+        else:
+            raise ValueError(f"base_npz missing 'inputs_i8' / 'inputs': {base_npz}")
+        if "targets_i8" in data:
+            b_tg = data["targets_i8"].astype(np.int8)
+        elif "targets" in data:
+            b_tg = np.clip(np.round(data["targets"].astype(np.float32) * 127.0), -127, 127).astype(np.int8)
+        else:
+            raise ValueError(f"base_npz missing 'targets_i8' / 'targets': {base_npz}")
+        if b_tg.ndim == 3:
+            b_tg = b_tg[:, None, :, :]
+        b_wt = (
+            data["weights"].astype(np.float32) * float(base_loss_scale)
+            if "weights" in data
+            else np.full(len(b_chars), float(base_loss_scale), dtype=np.float32)
+        )
 
     h_set = set(human_chars)
     keep_idx = [i for i, ch in enumerate(b_chars) if ch not in h_set]
     replaced = [ch for ch in b_chars if ch in h_set]
 
     if keep_idx:
+        if b_in.ndim != 4 or b_in.shape[1] < 4 or b_in.shape[2:] != human_inputs.shape[2:]:
+            raise ValueError(
+                f"base_npz inputs shape {b_in.shape} incompatible with human_inputs {human_inputs.shape}"
+            )
+        if b_tg.ndim != 4 or b_tg.shape[1] != 1 or b_tg.shape[2:] != human_targets.shape[2:]:
+            raise ValueError(
+                f"base_npz targets shape {b_tg.shape} incompatible with human_targets {human_targets.shape}"
+            )
         chars = human_chars + [b_chars[i] for i in keep_idx]
         inputs_i8 = np.concatenate([human_inputs, b_in[keep_idx, :4]], axis=0)
         targets_i8 = np.concatenate([human_targets, b_tg[keep_idx]], axis=0)
@@ -275,15 +291,18 @@ def build_human_extra_npz(
             except Exception:
                 pass
 
-            sl, dtu, c2, s2 = build_deskinned_channels(ref_cmds, canvas_size=canvas_size, padding=96.0, trunc_px=16.0)
+            trunc_px = 16.0 * (canvas_size / 256.0)
+            sl, dtu, c2, s2 = build_deskinned_channels(
+                ref_cmds, canvas_size=canvas_size, padding=96.0, trunc_px=trunc_px
+            )
             x_f = pack_input_tensor(
-                sl, dtu, c2, s2, uniform_half_width_u=40.0, canvas_size=canvas_size, padding=96.0, trunc_px=16.0
+                sl, dtu, c2, s2, uniform_half_width_u=40.0, canvas_size=canvas_size, padding=96.0, trunc_px=trunc_px
             )
             mask_target = rasterize_cmds(target_cmds, canvas_size=canvas_size * 2, padding=96.0)
             if not mask_target.any():
                 skipped.append({"char": ch, "reason": "empty_target_raster"})
                 continue
-            y_f = mask_to_normalized_sdf(mask_target, canvas_size, trunc_px=16.0)[None, :, :]
+            y_f = mask_to_normalized_sdf(mask_target, canvas_size, trunc_px=trunc_px)[None, :, :]
 
             inputs_list.append(np.clip(np.round(x_f * 127.0), -127, 127).astype(np.int8))
             targets_list.append(np.clip(np.round(y_f * 127.0), -127, 127).astype(np.int8))
@@ -315,14 +334,15 @@ def build_human_extra_npz(
         human_loss_scale=human_loss_scale,
     )
 
-    out_npz.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        out_npz,
-        chars=np.array(merged["chars"]),
-        inputs_i8=merged["inputs_i8"],
-        targets_i8=merged["targets_i8"],
-        weights=merged["weights"].astype(np.float32),
-    )
+    with atomic_write_path(out_npz, suffix=".npz") as tmp_p:
+        with tmp_p.open("wb") as fh:
+            np.savez_compressed(
+                fh,
+                chars=np.array(merged["chars"]),
+                inputs_i8=merged["inputs_i8"],
+                targets_i8=merged["targets_i8"],
+                weights=merged["weights"].astype(np.float32),
+            )
     npz_sha = sha256_file(out_npz)
     ious = [r["iou_vs_noto_sc"] for r in rows]
     iou_stats = {
@@ -347,24 +367,17 @@ def build_human_extra_npz(
         "groups": dict(Counter(r["group"] for r in rows)),
         "iou_vs_noto_sc": iou_stats,
     }
-    meta_path.parent.mkdir(parents=True, exist_ok=True)
-    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    audit_path.parent.mkdir(parents=True, exist_ok=True)
-    audit_path.write_text(
-        json.dumps({"meta": meta, "skipped": skipped, "excluded": excluded, "rows": rows}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
+    write_json_atomic(meta_path, meta)
+    write_json_atomic(
+        audit_path,
+        {"meta": meta, "skipped": skipped, "excluded": excluded, "rows": rows},
     )
     return {"reused": False, "meta": meta, "meta_path": meta_path, "audit_path": audit_path}
 
 
 def _discover_base_checkpoint(store: ArtifactStore) -> Optional[Path]:
-    for cand_dir in (store.checkpoints_dir, store.root / "archive" / "releases"):
-        if not cand_dir.exists():
-            continue
-        pts = sorted(cand_dir.rglob("*.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
-        if pts:
-            return pts[0]
-    return None
+    """Discover newest compatible Global-SDF (`zh-sdf-global-*.pt`) checkpoint, never legacy v1-v3 UNets."""
+    return store.find_latest_checkpoint()
 
 
 @dataclass
@@ -379,6 +392,9 @@ class HumanTrainOptions:
     policy_tsv: Optional[Path] = None
     base_npz: Optional[Path] = None
     base_ckpt: Optional[Path] = None
+    cache_dir: Optional[Path] = None
+    ckpt_out: Optional[Path] = None
+    out_json: Optional[Path] = None
     from_scratch: bool = False
     exclude_chars: str = ""
     canvas_size: int = 256
@@ -433,8 +449,9 @@ def run_human_sample_pipeline(opts: HumanTrainOptions, *, root: Optional[Path] =
     extra_meta = store.datasets_dir / f"human-radicals-{tag}.meta.json"
     audit_json = store.metrics_dir / f"human-radicals-audit-{tag}.json"
     launch_json = store.metrics_dir / f"train-launch-{tag}.json"
-    ckpt_out = store.checkpoint_path(tag)
-    out_json = store.train_log_path(tag)
+    ckpt_out = opts.ckpt_out or store.checkpoint_path(tag)
+    out_json = opts.out_json or store.train_log_path(tag)
+    cache_dir = opts.cache_dir or store.cache_dir
 
     signature = compute_cache_signature(
         sample_sha=sample_info["sha256"],
@@ -473,8 +490,7 @@ def run_human_sample_pipeline(opts: HumanTrainOptions, *, root: Optional[Path] =
     }
 
     if opts.dry_run:
-        launch_json.parent.mkdir(parents=True, exist_ok=True)
-        launch_json.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_json_atomic(launch_json, manifest)
         return manifest
 
     ids_map = parse_cjkvi_ids(ids_path) if ids_path.exists() else {}
@@ -502,8 +518,7 @@ def run_human_sample_pipeline(opts: HumanTrainOptions, *, root: Optional[Path] =
     )
     manifest["extra_meta"] = extra_res["meta"]
     manifest["status"] = "prepared" if opts.prepare_only else "running"
-    launch_json.parent.mkdir(parents=True, exist_ok=True)
-    launch_json.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_json_atomic(launch_json, manifest)
 
     if opts.prepare_only:
         return manifest
@@ -531,7 +546,7 @@ def run_human_sample_pipeline(opts: HumanTrainOptions, *, root: Optional[Path] =
         skip_otf=skip_otf,
         noto_sans=noto,
         ids_path=ids_path,
-        cache_dir=store.cache_dir,
+        cache_dir=cache_dir,
         ckpt_out=ckpt_out,
         out_json=out_json,
         noto_weight=opts.noto_weight,
@@ -578,5 +593,5 @@ def run_human_sample_pipeline(opts: HumanTrainOptions, *, root: Optional[Path] =
         manifest["build_metrics"] = build_metrics
         manifest["status"] = "ok_with_build"
 
-    launch_json.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_json_atomic(launch_json, manifest)
     return manifest

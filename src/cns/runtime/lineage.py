@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
+import os
 import subprocess
+import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterator, Optional
 
 
 def sha256_file(path: Path, chunk_size: int = 1 << 20) -> str:
@@ -50,13 +53,58 @@ def git_metadata(repo_root: Path) -> Dict[str, Any]:
     return info
 
 
+@contextmanager
+def atomic_write_path(target: str | Path, *, suffix: str = "") -> Iterator[Path]:
+    """Yield a unique sibling temp path and atomically replace `target` on success.
+
+    Cleans up the temp file if an exception occurs before replacement.
+    """
+    dest = Path(target)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    eff_suffix = suffix if suffix else (dest.suffix + ".tmp")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(dest.parent),
+        prefix=f".{dest.name}.",
+        suffix=eff_suffix,
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        yield tmp_path
+        os.replace(str(tmp_path), str(dest))
+    except BaseException:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def write_json_atomic(path: Path, payload: Any, *, indent: int = 2) -> Path:
-    """Write UTF-8 JSON atomically via temp file rename."""
+    """Write UTF-8 JSON atomically via unique sibling temp file + `os.replace`."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=indent), encoding="utf-8")
-    tmp.replace(path)
+    text = json.dumps(payload, ensure_ascii=False, indent=indent)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(str(tmp_path), str(path))
+    except BaseException:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
     return path
 
 

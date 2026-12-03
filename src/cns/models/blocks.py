@@ -9,6 +9,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def _safe_num_groups(channels: int, groups: int) -> int:
+    g = min(groups, channels)
+    while g > 1 and (channels % g) != 0:
+        g -= 1
+    return max(1, g)
+
+
 class CNNBlock(nn.Module):
     """Conv + GroupNorm + SiLU."""
 
@@ -17,7 +24,7 @@ class CNNBlock(nn.Module):
         pad = kernel_size // 2
         self.net = nn.Sequential(
             nn.Conv2d(in_ch, out_ch, kernel_size=kernel_size, stride=stride, padding=pad, bias=False),
-            nn.GroupNorm(min(groups, out_ch), out_ch),
+            nn.GroupNorm(_safe_num_groups(out_ch, groups), out_ch),
             nn.SiLU(inplace=True),
         )
 
@@ -30,7 +37,7 @@ class ResBlock(nn.Module):
 
     def __init__(self, channels: int, groups: int = 8) -> None:
         super().__init__()
-        g = min(groups, channels)
+        g = _safe_num_groups(channels, groups)
         self.block = nn.Sequential(
             nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(g, channels),
@@ -49,6 +56,8 @@ class SincosPositionalEncoding(nn.Module):
 
     def __init__(self, grid_h: int, grid_w: int, d_model: int) -> None:
         super().__init__()
+        if d_model <= 0 or (d_model % 4) != 0:
+            raise ValueError(f"d_model must be a positive multiple of 4 for 2D sincos PE, got {d_model}")
         half = d_model // 4
         freqs = torch.exp(torch.arange(half).float() * (-math.log(10000.0) / max(half, 1)))
 

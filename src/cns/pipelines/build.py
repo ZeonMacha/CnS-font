@@ -33,7 +33,7 @@ from cns.qa.context import QAConfig
 from cns.qa.gates import GlyphQAGateV46, StructuralGateV3, StructuralGateV45, evaluate_qa_cpu_parts
 from cns.qa.repairs import repair_phantom_islands
 from cns.runtime.artifacts import ArtifactStore, sanitize_ps_tag
-from cns.runtime.lineage import LineageRecord, git_head_sha
+from cns.runtime.lineage import LineageRecord, git_head_sha, write_json_atomic
 from cns.runtime.parallel import get_mp_context
 from cns.vectorize.single_pass import VecParams, sdf_to_cmds_single_pass
 
@@ -181,7 +181,7 @@ class BatchSynthesizer:
 
         ref_cmds_map: Dict[str, List[DrawCmd]] = {}
         remaining: List[str] = []
-        for ch in chars:
+        for ch in dict.fromkeys(chars):
             sc_c = sn_sc_cmds_map.get(ch)
             if sc_c:
                 ref_cmds_map[ch] = sc_c
@@ -331,6 +331,7 @@ def run_build_tg8105(
     max_shift_px: Optional[float] = None,
     detail_qa: bool = False,
     emit_full: bool = False,
+    vec_params: Optional[VecParams] = None,
 ) -> Dict[str, Any]:
     """Execute full TG-8105 classification, batched synthesis, packaging, and invariant verification."""
     t0 = time.time()
@@ -347,46 +348,53 @@ def run_build_tg8105(
     eff_noto_weight = predictor.noto_weight
 
     skip_ext = SkipProOutlineExtractor(skip_otf)
-    sn_jp = SansLightExtractor(noto_sans, language="ja", weight=eff_noto_weight)
-    sn_sc = SansLightExtractor(noto_sans, language="zh-Hans", weight=eff_noto_weight)
+    try:
+        sn_jp = SansLightExtractor(noto_sans, language="ja", weight=eff_noto_weight)
+        sn_sc = SansLightExtractor(noto_sans, language="zh-Hans", weight=eff_noto_weight)
 
-    cls_gate = StructuralGateV3(sn_jp, sn_sc)
-    accept_gate = StructuralGateV45(sn_jp, sn_sc)
-    qa_gate = GlyphQAGateV46(structural_gate=accept_gate, cfg=QAConfig()) if detail_qa else None
+        cls_gate = StructuralGateV3(sn_jp, sn_sc)
+        accept_gate = StructuralGateV45(sn_jp, sn_sc)
+        qa_gate = (
+            GlyphQAGateV46(structural_gate=accept_gate, cfg=QAConfig(trunc_px=predictor.trunc_px))
+            if detail_qa
+            else None
+        )
 
-    tg_levels = load_tg8105_table(tg_dir)
-    policy_map = load_variant_policy(policy_tsv)
+        tg_levels = load_tg8105_table(tg_dir)
+        policy_map = load_variant_policy(policy_tsv)
 
-    print(f"[cns-build] Loaded {len(ids_map)} IDS entries | Classifying TG-8105...", flush=True)
-    cls_res = classify_tg8105(tg_levels, skip_ext, sn_jp, sn_sc, cls_gate, ids_map, policy_map)
-    print(
-        f"[cns-build] Classification: missing={len(cls_res.missing)} | sc_variant={len(cls_res.sc_variant)} | "
-        f"keep_policy={len(cls_res.keep_policy)} | keep_same_gid={len(cls_res.keep_same_gid)} | "
-        f"keep_v1_v2={len(cls_res.keep_v1_v2)} | keep_already_sc={len(cls_res.keep_already_sc)}",
-        flush=True,
-    )
-    if len(cls_res.sc_variant) == 0:
-        raise RuntimeError("Classifier produced 0 SC variants!")
+        print(f"[cns-build] Loaded {len(ids_map)} IDS entries | Classifying TG-8105...", flush=True)
+        cls_res = classify_tg8105(tg_levels, skip_ext, sn_jp, sn_sc, cls_gate, ids_map, policy_map)
+        print(
+            f"[cns-build] Classification: missing={len(cls_res.missing)} | sc_variant={len(cls_res.sc_variant)} | "
+            f"keep_policy={len(cls_res.keep_policy)} | keep_same_gid={len(cls_res.keep_same_gid)} | "
+            f"keep_v1_v2={len(cls_res.keep_v1_v2)} | keep_already_sc={len(cls_res.keep_already_sc)}",
+            flush=True,
+        )
+        if len(cls_res.sc_variant) == 0:
+            raise RuntimeError("Classifier produced 0 SC variants!")
 
-    synth = BatchSynthesizer(predictor)
-    store = ArtifactStore()
-    lineage = LineageRecord(
-        run_type="build_tg8105",
-        semver=version_tag,
-        git_commit=git_head_sha(store.root),
-        config={"ckpt_path": str(ckpt_path), "detail_qa": detail_qa, "noto_weight": eff_noto_weight},
-    )
-    lineage.add_input("skip_otf", skip_otf, root=store.root)
-    lineage.add_input("ckpt_path", ckpt_path, root=store.root)
+        synth = BatchSynthesizer(predictor, vec_params=vec_params)
+        store = ArtifactStore()
+        lineage = LineageRecord(
+            run_type="build_tg8105",
+            semver=version_tag,
+            git_commit=git_head_sha(store.root),
+            config={"ckpt_path": str(ckpt_path), "detail_qa": detail_qa, "noto_weight": eff_noto_weight},
+        )
+        lineage.add_input("skip_otf", skip_otf, root=store.root)
+        lineage.add_input("ckpt_path", ckpt_path, root=store.root)
 
-    missing_targets = [c for c in cls_res.missing if c not in HARD_KEEP_CHARS]
-    variant_targets = [c for c in cls_res.sc_variant if c not in HARD_KEEP_CHARS]
+        missing_targets = [c for c in cls_res.missing if c not in HARD_KEEP_CHARS]
+        variant_targets = [c for c in cls_res.sc_variant if c not in HARD_KEEP_CHARS]
 
-    sc_cmds_map: Dict[str, List[DrawCmd]] = {}
-    for ch in tqdm(variant_targets + missing_targets, desc="Extracting SC refs", mininterval=10):
-        cmds = sn_sc.get_gid_and_cmds(ch, "zh-Hans")[1]
-        if cmds:
-            sc_cmds_map[ch] = cmds
+        sc_cmds_map: Dict[str, List[DrawCmd]] = {}
+        for ch in tqdm(variant_targets + missing_targets, desc="Extracting SC refs", mininterval=10):
+            cmds = sn_sc.get_gid_and_cmds(ch, "zh-Hans")[1]
+            if cmds:
+                sc_cmds_map[ch] = cmds
+    finally:
+        skip_ext.close()
 
     missing_cmds: Dict[int, List[DrawCmd]] = {}
     variant_cmds: Dict[int, List[DrawCmd]] = {}
@@ -507,9 +515,7 @@ def run_build_tg8105(
     lineage.add_output("missing_otf", missing_otf, root=store.root)
     lineage.add_output("variants_otf", variants_otf, root=store.root)
 
-    (review_dir / f"needs-review-{version_tag}.json").write_text(
-        json.dumps(needs_review_info, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    write_json_atomic(review_dir / f"needs-review-{version_tag}.json", needs_review_info)
     if needs_review_cmds:
         build_standalone_cns_otf(
             skip_otf,
@@ -520,8 +526,6 @@ def run_build_tg8105(
             ps_name=f"CnS{vtag_ps}NeedsReview-Bold",
             subroutinize=False,
         )
-
-    skip_ext.close()
 
     if emit_full:
         full_otf = dist_dir / f"CnS-SkipPro-B-{version_tag}-Full.otf"
@@ -585,10 +589,6 @@ def run_build_tg8105(
             "outputs": lineage.outputs,
         },
     }
-    (metrics_dir / f"glyph-manifest-{version_tag}.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    (metrics_dir / f"metrics-{version_tag}.json").write_text(
-        json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    write_json_atomic(metrics_dir / f"glyph-manifest-{version_tag}.json", manifest)
+    write_json_atomic(metrics_dir / f"metrics-{version_tag}.json", metrics)
     return metrics

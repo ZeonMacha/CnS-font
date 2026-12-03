@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from pathlib import Path
+import threading
 from typing import Any, Callable, Dict, List, Optional, Protocol
 
 from cns.runtime.lineage import LineageRecord
@@ -35,36 +36,49 @@ class BaseObserver:
 
 
 class EventBus:
-    """Lightweight fan-out dispatcher for pipeline lifecycle events and topic callbacks."""
+    """Thread-safe lightweight fan-out dispatcher for pipeline lifecycle events and topic callbacks."""
 
     def __init__(self, observers: Optional[List[RunObserver]] = None) -> None:
+        self._lock = threading.RLock()
         self.observers: List[RunObserver] = list(observers or [])
         self._topics: Dict[str, List[Callable[[Dict[str, Any]], None]]] = defaultdict(list)
 
     def register(self, observer: RunObserver) -> None:
-        self.observers.append(observer)
+        with self._lock:
+            self.observers.append(observer)
 
     def subscribe(self, topic: str, callback: Callable[[Dict[str, Any]], None]) -> None:
-        self._topics[topic].append(callback)
+        with self._lock:
+            self._topics[topic].append(callback)
 
     def emit(self, topic: str, payload: Dict[str, Any]) -> None:
-        for cb in self._topics.get(topic, ()):
+        with self._lock:
+            callbacks = list(self._topics.get(topic, ()))
+        for cb in callbacks:
             cb(payload)
 
     def emit_run_start(self, info: Dict[str, Any]) -> None:
-        for obs in self.observers:
+        with self._lock:
+            obs_list = list(self.observers)
+        for obs in obs_list:
             obs.on_run_start(info)
 
     def emit_glyph_accepted(self, ch: str, payload: Dict[str, Any]) -> None:
-        for obs in self.observers:
+        with self._lock:
+            obs_list = list(self.observers)
+        for obs in obs_list:
             obs.on_glyph_accepted(ch, payload)
 
     def emit_glyph_rejected(self, ch: str, payload: Dict[str, Any]) -> None:
-        for obs in self.observers:
+        with self._lock:
+            obs_list = list(self.observers)
+        for obs in obs_list:
             obs.on_glyph_rejected(ch, payload)
 
     def emit_run_end(self, summary: Dict[str, Any]) -> None:
-        for obs in self.observers:
+        with self._lock:
+            obs_list = list(self.observers)
+        for obs in obs_list:
             obs.on_run_end(summary)
 
 

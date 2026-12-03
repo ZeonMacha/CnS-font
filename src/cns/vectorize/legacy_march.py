@@ -196,11 +196,15 @@ def sdf_to_cff_commands(
     min_contour_area_upem: float = 40.0,
 ) -> List[DrawCmd]:
     """Extract sub-pixel zero-level-set contours from SDF and convert to CFF commands."""
-    sdf_hi = zoom(sdf.astype(np.float32), upsample_factor, order=3) if upsample_factor > 1 else sdf.astype(np.float32)
+    arr = np.asarray(sdf, dtype=np.float32)
+    if arr.ndim != 2 or min(arr.shape) < 2:
+        raise ValueError(f"Expected 2D SDF array with shape >= (2, 2), got {arr.shape}")
+    up = max(1, int(upsample_factor))
+    sdf_hi = zoom(arr, up, order=3) if up > 1 else arr
     pad = 2
     sdf_padded = np.pad(sdf_hi, pad, mode="constant", constant_values=-1.0)
     hi_spec = CanvasSpec(
-        canvas_size=base_spec.canvas_size * upsample_factor,
+        canvas_size=int(sdf_hi.shape[0]),
         em_ratio=base_spec.em_ratio,
         upem=base_spec.upem,
         cjk_ascender=base_spec.cjk_ascender,

@@ -29,6 +29,8 @@ def shift_2d(arr: np.ndarray, dx: int, dy: int, fill: float) -> np.ndarray:
     """Translate the last two spatial dimensions `(H, W)` by `(dx, dy)` with constant fill."""
     out = np.full_like(arr, fill)
     h, w = arr.shape[-2], arr.shape[-1]
+    if abs(dx) >= w or abs(dy) >= h:
+        return out
     src_x0, src_x1 = max(0, -dx), min(w, w - dx)
     dst_x0, dst_x1 = max(0, dx), min(w, w + dx)
     src_y0, src_y1 = max(0, -dy), min(h, h - dy)

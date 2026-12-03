@@ -36,9 +36,10 @@ def make_semver(prefix: str = "4.8.0", buildtime: Optional[str] = None) -> str:
     return f"{'.'.join(parts[:3])}-{ts}"
 
 
-def sanitize_ps_tag(tag: str) -> str:
-    """Strip characters invalid in OpenType CFF PostScript names (e.g. dots)."""
-    return re.sub(r"[^A-Za-z0-9-]", "", tag)
+def sanitize_ps_tag(tag: str, fallback: str = "CnSFont") -> str:
+    """Strip characters invalid in OpenType CFF PostScript names (e.g. dots), never returning empty."""
+    cleaned = re.sub(r"[^A-Za-z0-9-]", "", tag or "")
+    return cleaned or fallback
 
 
 @dataclass
@@ -160,7 +161,7 @@ class ArtifactStore:
                 f"CnS-SkipPro-B-{tag}*-Full.otf",
                 f"CnS-SkipPro-B-{tag}*-Missing.otf",
             ):
-                matches = sorted(self.dist_dir.glob(pattern))
+                matches = sorted(self.dist_dir.glob(pattern), reverse=True)
                 if matches:
                     stem = matches[0].stem
                     resolved = stem.removeprefix("CnS-SkipPro-B-").rsplit("-", 1)[0]
