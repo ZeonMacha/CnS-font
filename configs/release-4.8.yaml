@@ -1,0 +1,26 @@
+# CnS 4.8.0 standard training & build profile (extends default.yaml)
+inherits: default.yaml
+
+train:
+  batch_size: 16
+  stage1_epochs: 5
+  stage2_epochs: 15
+  stage1_lr: 1.5e-4
+  stage2_lr: 5.0e-5
+  warmup_epochs: 2
+  weight_decay: 0.01
+  grad_clip: 1.0
+  val_target_size: 200
+  radical_boost: 3.0
+  extra_mix_ratio: 0.22
+  extra_loss_weight: 1.0
+  extra_val_ratio: 0.10
+  gap_boost: 4.5
+  border_weight: 1.5
+  fog_weight: 0.45
+  uncert_weight: 0.08
+
+build:
+  batch_size: 16
+  emit_full: true
+  version_prefix: "4.8.0"

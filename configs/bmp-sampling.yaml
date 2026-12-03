@@ -1,0 +1,16 @@
+# CnS direct bitmap export & stochastic sampling profile (extends default.yaml)
+inherits: default.yaml
+
+inference:
+  batch_size: 8
+  bmp_dir: artifacts/bmp
+  bmp_ext: png
+  bmp_size: 256
+  bmp_binary: false
+  bmp_dw: 0.0
+  bmp_ru: 40.0
+  bmp_mc: false
+  bmp_jitter: false
+  bmp_samples: 1
+  sinks:
+    - bitmap

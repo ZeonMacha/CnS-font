@@ -1,0 +1,41 @@
+# Default CnS- configuration (Single Source of Truth)
+canvas:
+  canvas_size: 256
+  padding: 96.0
+  upem: 1000
+  cjk_ascender: 880
+  trunc_px: 16.0
+
+paths:
+  skip_otf: inputs/FOT-SkipPro-B.OTF
+  tg_dir: inputs/data_v2/tg8105
+  ids_path: inputs/data_v2/ids.txt
+  policy_tsv: inputs/data_v3/variant_policy.tsv
+  human_sample_otf: inputs/manual_review/CnS-Font-Human-sample.otf
+  dist_dir: dist
+  artifacts_dir: artifacts
+  archive_dir: archive
+
+model:
+  arch: transformer_v46
+  in_channels: 5
+  d_model: 768
+  n_transformer_layers: 4
+  n_heads: 12
+  dropout: 0.1
+  mc_dropout: 0.08
+  max_shift_px: 14.0
+  use_radical_mask: true
+  use_local_attn_32: true
+  noto_weight: 300
+
+vectorizer:
+  name: single_pass
+  fit_tol_u: 2.2
+  smooth_iters: 12
+
+qa:
+  detail_qa: false
+  repair_phantoms: true
+  drop_speckles: true
+  canvas_size: 384

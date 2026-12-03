@@ -2,17 +2,25 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
+.pytest_cache/
 .venv/
 venv/
 .uv_cache/
 
-# Large Dataset Cache & Temporary PoC Artifacts
+# Generated Dataset Caches, Large Checkpoints, Bitmaps & Logs
 datasets/
-data_v2/ids.txt
-data_v2/mmh_*.txt
-outputs/CnS-SkipPro-B-M1-PoC.otf
-outputs/m1_*
-outputs/*.log
+artifacts/datasets/
+artifacts/checkpoints/*.pt
+zh-sdf-global-*.pt
+artifacts/cache/
+artifacts/bmp/
+artifacts/logs/*.log
 *.log
-outputs/*outliers.json
-checkpoints/m1_*
+
+# Downloadable Raw Input Dictionaries (kept outside Git)
+inputs/data_v2/ids.txt
+inputs/data_v2/mmh_*.txt
+
+# Local PoC & Temporary QA Outlier Artifacts
+archive/releases/0.1.0-202611212150/
+*qa-outliers*.json
