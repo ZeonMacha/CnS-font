@@ -7,6 +7,7 @@ from typing import Dict, Tuple, Union
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from cns.models.blocks import (
     CNNBlock,
@@ -40,6 +41,7 @@ class GlobalGlyphTransformerV46(nn.Module):
         max_shift_px: float = 14.0,
         use_local_attn_32: bool = True,
         local_window_size: int = 8,
+        use_skip_warp: bool = False,
     ) -> None:
         super().__init__()
         if use_radical_mask and in_channels == 4:
@@ -53,6 +55,7 @@ class GlobalGlyphTransformerV46(nn.Module):
         self.n_transformer_layers = n_transformer_layers
         self.max_shift_px = max_shift_px
         self.use_local_attn_32 = use_local_attn_32
+        self.use_skip_warp = use_skip_warp
 
         if canvas_size <= 0 or (canvas_size % patch_size) != 0:
             raise ValueError(f"canvas_size ({canvas_size}) must be a positive multiple of patch_size ({patch_size})")
@@ -122,6 +125,17 @@ class GlobalGlyphTransformerV46(nn.Module):
         )
 
         c_final = c1 // 2
+        if self.use_skip_warp:
+            self.coarse_flow_head = nn.Conv2d(c2, 2, kernel_size=3, padding=1)
+            nn.init.normal_(self.coarse_flow_head.weight, mean=0.0, std=1e-3)
+            nn.init.zeros_(self.coarse_flow_head.bias)
+            self.skip_gate1 = nn.Conv2d(c2, c2, kernel_size=1)
+            nn.init.zeros_(self.skip_gate1.weight)
+            nn.init.constant_(self.skip_gate1.bias, 1.0)
+            self.skip_gate0 = nn.Conv2d(c1, c1, kernel_size=1)
+            nn.init.zeros_(self.skip_gate0.weight)
+            nn.init.constant_(self.skip_gate0.bias, 1.0)
+
         self.flow_head = nn.Conv2d(c_final, 2, kernel_size=3, padding=1)
         nn.init.normal_(self.flow_head.weight, mean=0.0, std=1e-3)
         nn.init.zeros_(self.flow_head.bias)
@@ -178,10 +192,34 @@ class GlobalGlyphTransformerV46(nn.Module):
         u3 = self.up3(torch.cat([spatial, f3], dim=1))
         u3 = self.mc_drop3(self.local_attn_32(u3))
         u2 = self.mc_drop2(self.up2(torch.cat([u3, f2], dim=1)))
-        u1 = self.mc_drop1(self.up1(torch.cat([u2, f1], dim=1)))
-        u0 = self.up0(torch.cat([u1, f0], dim=1))
 
-        flow_px = self.max_shift_px * torch.tanh(self.flow_head(u0))
+        if self.use_skip_warp:
+            # Coarse optical flow at 64x64 (in 256-px units) guided by Transformer + local_attn_32
+            # [B, c2, 64, 64] -> [B, 2, 64, 64]
+            raw_flow_64 = self.coarse_flow_head(u2)
+            flow_64_px = self.max_shift_px * torch.tanh(raw_flow_64)
+            # Warp f1 [B, c2, 64, 64] using scaled flow (64 / canvas_size) + learned spatial gate
+            f1_w = warp_tensor(f1, flow_64_px * (float(f1.size(2)) / float(self.canvas_size)))
+            f1_in = f1_w * torch.sigmoid(self.skip_gate1(u2))
+            u1 = self.mc_drop1(self.up1(torch.cat([u2, f1_in], dim=1)))
+
+            # Upsample coarse flow to 128x128 and warp f0 [B, c1, 128, 128]
+            flow_128_px = F.interpolate(flow_64_px, size=f0.shape[-2:], mode="bilinear", align_corners=False)
+            f0_w = warp_tensor(f0, flow_128_px * (float(f0.size(2)) / float(self.canvas_size)))
+            f0_in = f0_w * torch.sigmoid(self.skip_gate0(u1))
+            u0 = self.up0(torch.cat([u1, f0_in], dim=1))
+
+            # Residual flow refinement at full resolution [B, 2, 256, 256]
+            raw_flow_256 = (
+                F.interpolate(raw_flow_64, size=u0.shape[-2:], mode="bilinear", align_corners=False)
+                + self.flow_head(u0)
+            )
+            flow_px = self.max_shift_px * torch.tanh(raw_flow_256)
+        else:
+            u1 = self.mc_drop1(self.up1(torch.cat([u2, f1], dim=1)))
+            u0 = self.up0(torch.cat([u1, f0], dim=1))
+            flow_px = self.max_shift_px * torch.tanh(self.flow_head(u0))
+
         warped_bases = warp_tensor(torch.cat([ch0, ch1], dim=1), flow_px)
         head_in = torch.cat([u0, warped_bases], dim=1)
         pred_sdf = torch.tanh(self.sdf_head(head_in))

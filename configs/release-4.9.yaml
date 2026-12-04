@@ -1,0 +1,24 @@
+# CnS 4.9.0 coarse-to-fine skip-warp + active optical-flow supervision profile
+inherits: release-4.8.yaml
+
+model:
+  max_shift_px: 36.0
+  use_skip_warp: true
+
+train:
+  batch_size: 16
+  stage1_epochs: 5
+  stage2_epochs: 25
+  stage1_lr: 1.5e-4
+  stage2_lr: 6.0e-5
+  warmup_epochs: 2
+  flow_tv_weight: 0.025
+  flow_l2_weight: 0.0005
+  warp_align_weight: 0.25
+  extra_mix_ratio: 0.25
+  extra_loss_weight: 1.0
+
+build:
+  batch_size: 16
+  emit_full: true
+  version_prefix: "4.9.0"

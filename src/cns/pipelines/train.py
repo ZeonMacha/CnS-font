@@ -102,6 +102,9 @@ def test_vram(
     batch_size: int = 16,
     use_radical_mask: bool = False,
     use_local_attn_32: bool = True,
+    use_skip_warp: bool = False,
+    max_shift_px: float = 14.0,
+    warp_align_weight: float = 0.0,
 ) -> Dict[str, float]:
     """Forward/backward smoke test checking peak memory and Stage-1 gradient flow."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -113,9 +116,11 @@ def test_vram(
         in_channels=in_ch,
         use_radical_mask=use_radical_mask,
         canvas_size=canvas_size,
+        max_shift_px=max_shift_px,
         use_local_attn_32=use_local_attn_32,
+        use_skip_warp=use_skip_warp,
     ).to(device)
-    criterion = GlobalGlyphLossV46(trunc_px=trunc_px).to(device)
+    criterion = GlobalGlyphLossV46(trunc_px=trunc_px, warp_align_weight=warp_align_weight).to(device)
 
     x = torch.randn(batch_size, in_ch, canvas_size, canvas_size, device=device)
     y = torch.randn(batch_size, 1, canvas_size, canvas_size, device=device).clamp(-1.0, 1.0)
@@ -125,7 +130,7 @@ def test_vram(
         param.requires_grad = not name.startswith(("stem.", "down1.", "down2.", "down3."))
     model.train()
     pred, flow, logvar = model(x, return_uncertainty=True)
-    loss, m = criterion(pred, y, flow, pred_logvar=logvar, sample_weight=sw)
+    loss, m = criterion(pred, y, flow, pred_logvar=logvar, sample_weight=sw, input_sdf=x[:, 0:1])
     loss.backward()
     t_grad_norm = sum(
         float(p.grad.detach().norm())
@@ -174,7 +179,7 @@ def _run_epoch(
         optimizer.zero_grad(set_to_none=True)
         with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             pred, flow, logvar = model(x, return_uncertainty=True)
-            loss, m = criterion(pred, y, flow, pred_logvar=logvar, sample_weight=sw_t)
+            loss, m = criterion(pred, y, flow, pred_logvar=logvar, sample_weight=sw_t, input_sdf=x[:, 0:1])
         if use_scaler and scaler is not None:
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
@@ -191,7 +196,8 @@ def _run_epoch(
         if log_every > 0 and (step % log_every == 0 or step == steps):
             print(
                 f"    [step {step:04d}/{steps:04d}] loss={float(loss.detach()):.4f} "
-                f"sdf={float(m.get('sdf_l1', 0.0)):.4f} soft_iou={float(m.get('soft_iou', 0.0)):.4f}",
+                f"sdf={float(m.get('sdf_l1', 0.0)):.4f} soft_iou={float(m.get('soft_iou', 0.0)):.4f} "
+                f"flow_px={float(m.get('flow_mean_px', 0.0)):.2f} warp={float(m.get('warp_align', 0.0)):.4f}",
                 flush=True,
             )
 
@@ -229,10 +235,14 @@ def run_training(
     max_shift_px: float = 14.0,
     use_radical_mask: bool = False,
     use_local_attn_32: bool = True,
+    use_skip_warp: bool = False,
     gap_boost: float = 4.5,
     border_weight: float = 1.5,
     fog_weight: float = 0.45,
     uncert_weight: float = 0.08,
+    flow_tv_weight: float = 0.06,
+    flow_l2_weight: float = 0.005,
+    warp_align_weight: float = 0.0,
     val_target_size: int = 200,
     radical_boost: float = 3.0,
     stage1_epochs: int = 5,
@@ -266,6 +276,7 @@ def run_training(
         mc_dropout=mc_dropout,
         max_shift_px=max_shift_px,
         use_local_attn_32=use_local_attn_32,
+        use_skip_warp=use_skip_warp,
     ).to(device)
 
     resumed_from: Optional[str] = None
@@ -316,6 +327,9 @@ def run_training(
         border_weight=border_weight,
         fog_weight=fog_weight,
         uncert_weight=uncert_weight,
+        flow_tv_weight=flow_tv_weight,
+        flow_l2_weight=flow_l2_weight,
+        warp_align_weight=warp_align_weight,
         trunc_px=trunc_px,
     ).to(device)
     scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
@@ -325,6 +339,7 @@ def run_training(
         in_channels=in_ch,
         use_radical_mask=use_radical_mask,
         use_local_attn_32=use_local_attn_32,
+        use_skip_warp=use_skip_warp,
         canvas_size=canvas_size,
         d_model=d_model,
         n_heads=n_heads,
@@ -422,6 +437,9 @@ def run_training(
         "in_channels": in_ch,
         "use_radical_mask": use_radical_mask,
         "use_local_attn_32": use_local_attn_32,
+        "use_skip_warp": use_skip_warp,
+        "max_shift_px": max_shift_px,
+        "warp_align_weight": warp_align_weight,
         "mc_dropout": mc_dropout,
         "noto_sans": noto_sans.name,
         "noto_weight": noto_weight,

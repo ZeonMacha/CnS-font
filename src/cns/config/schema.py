@@ -54,6 +54,7 @@ class ModelConfig:
     max_shift_px: float = 14.0
     use_radical_mask: bool = True
     use_local_attn_32: bool = True
+    use_skip_warp: bool = False
     noto_weight: Optional[int] = 300
 
 
@@ -107,6 +108,9 @@ class TrainConfig:
     border_weight: float = 1.5
     fog_weight: float = 0.45
     uncert_weight: float = 0.08
+    flow_tv_weight: float = 0.06
+    flow_l2_weight: float = 0.005
+    warp_align_weight: float = 0.0
 
 
 @dataclass

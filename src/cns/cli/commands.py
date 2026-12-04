@@ -324,6 +324,11 @@ def register_train_parser(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument("--no_radical_mask", action="store_true", default=False)
     p.add_argument("--local_attn_32", action="store_true", default=False)
     p.add_argument("--no_local_attn_32", action="store_true", default=False)
+    p.add_argument("--use_skip_warp", action="store_true", default=False)
+    p.add_argument("--no_skip_warp", action="store_true", default=False)
+    p.add_argument("--warp_align_weight", type=float, default=None)
+    p.add_argument("--flow_tv_weight", type=float, default=None)
+    p.add_argument("--flow_l2_weight", type=float, default=None)
     p.add_argument("--gap_boost", type=float, default=None)
     p.add_argument("--border_weight", type=float, default=None)
     p.add_argument("--fog_weight", type=float, default=None)
@@ -369,12 +374,22 @@ def cmd_train(args: argparse.Namespace) -> int:
     else:
         use_local_attn_32 = bool(cfg.model.use_local_attn_32)
 
+    if args.no_skip_warp:
+        use_skip_warp = False
+    elif args.use_skip_warp:
+        use_skip_warp = True
+    else:
+        use_skip_warp = bool(cfg.model.use_skip_warp)
+
     if args.test_vram:
         res = test_vram(
             canvas_size=canvas_size,
             batch_size=batch_size,
             use_radical_mask=use_radical_mask,
             use_local_attn_32=use_local_attn_32,
+            use_skip_warp=use_skip_warp,
+            max_shift_px=_pick(args.max_shift_px, cfg.model.max_shift_px),
+            warp_align_weight=_pick(args.warp_align_weight, cfg.train.warp_align_weight),
         )
         print(json.dumps(res, ensure_ascii=False, indent=2), flush=True)
         return 0
@@ -413,10 +428,14 @@ def cmd_train(args: argparse.Namespace) -> int:
         max_shift_px=_pick(args.max_shift_px, cfg.model.max_shift_px),
         use_radical_mask=use_radical_mask,
         use_local_attn_32=use_local_attn_32,
+        use_skip_warp=use_skip_warp,
         gap_boost=_pick(args.gap_boost, cfg.train.gap_boost),
         border_weight=_pick(args.border_weight, cfg.train.border_weight),
         fog_weight=_pick(args.fog_weight, cfg.train.fog_weight),
         uncert_weight=_pick(args.uncert_weight, cfg.train.uncert_weight),
+        flow_tv_weight=_pick(args.flow_tv_weight, cfg.train.flow_tv_weight),
+        flow_l2_weight=_pick(args.flow_l2_weight, cfg.train.flow_l2_weight),
+        warp_align_weight=_pick(args.warp_align_weight, cfg.train.warp_align_weight),
         val_target_size=_pick(args.val_target_size, cfg.train.val_target_size),
         radical_boost=_pick(args.radical_boost, cfg.train.radical_boost),
         stage1_epochs=_pick(args.stage1_epochs, cfg.train.stage1_epochs),

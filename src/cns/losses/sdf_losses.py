@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from cns.losses.registry import register_loss
+from cns.models.blocks import warp_tensor
 
 
 class SoftSkeletonize(nn.Module):
@@ -80,6 +81,7 @@ class GlobalGlyphLossV46(nn.Module):
         iou_weight: float = 0.6,
         flow_tv_weight: float = 0.06,
         flow_l2_weight: float = 0.005,
+        warp_align_weight: float = 0.0,
         eikonal_weight: float = 0.25,
         fog_weight: float = 0.45,
         curv_weight: float = 0.50,
@@ -98,6 +100,7 @@ class GlobalGlyphLossV46(nn.Module):
         self.iou_weight = iou_weight
         self.flow_tv_weight = flow_tv_weight
         self.flow_l2_weight = flow_l2_weight
+        self.warp_align_weight = warp_align_weight
         self.eikonal_weight = eikonal_weight
         self.fog_weight = fog_weight
         self.curv_weight = curv_weight
@@ -136,6 +139,7 @@ class GlobalGlyphLossV46(nn.Module):
         flow_px: torch.Tensor,
         pred_logvar: Optional[torch.Tensor] = None,
         sample_weight: Optional[torch.Tensor] = None,
+        input_sdf: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         h_in, w_in = pred_sdf.size(2), pred_sdf.size(3)
         crop = 4 if (h_in > 8 and w_in > 8) else 0
@@ -223,6 +227,15 @@ class GlobalGlyphLossV46(nn.Module):
         tv_y = (f[:, :, 1:, :] - f[:, :, :-1, :]).abs().mean()
         loss_flow = self.flow_tv_weight * (tv_x + tv_y) + self.flow_l2_weight * (f ** 2).mean()
 
+        if input_sdf is not None and self.warp_align_weight > 0.0:
+            # FP32 warp alignment gives flow_px direct supervision toward target_sdf geometry
+            warped_in_full = warp_tensor(input_sdf.float(), flow_px.float())
+            warped_in_c = warped_in_full[:, :, crop:-crop, crop:-crop] if crop > 0 else warped_in_full
+            warp_l1_per = (warped_in_c - t32).abs().mean(dim=(1, 2, 3))
+            loss_warp_align = self._weighted_batch_mean(warp_l1_per, sw_norm)
+        else:
+            loss_warp_align = torch.zeros((), device=p.device, dtype=torch.float32)
+
         pgx32, pgy32 = self._spatial_grad(p32)
         tgx32, tgy32 = self._spatial_grad(t32)
         p_gnorm = torch.sqrt(pgx32 * pgx32 + pgy32 * pgy32 + 1e-6)
@@ -286,6 +299,7 @@ class GlobalGlyphLossV46(nn.Module):
             + self.cldice_weight * loss_cldice
             + self.iou_weight * loss_iou
             + loss_flow
+            + self.warp_align_weight * loss_warp_align
             + self.eikonal_weight * loss_eikonal
             + self.fog_weight * loss_fog
             + self.curv_weight * loss_curv
@@ -302,6 +316,8 @@ class GlobalGlyphLossV46(nn.Module):
             "cldice": float(loss_cldice.detach()),
             "soft_iou": float(soft_iou_val.detach()),
             "flow_tv": float((tv_x + tv_y).detach()),
+            "flow_mean_px": float(torch.sqrt(f[:, 0:1] ** 2 + f[:, 1:2] ** 2 + 1e-8).mean().detach()),
+            "warp_align": float(loss_warp_align.detach()),
             "eikonal": float(loss_eikonal.detach()),
             "fog_loss": float(loss_fog.detach()),
             "curv_l1": float(loss_curv.detach()),

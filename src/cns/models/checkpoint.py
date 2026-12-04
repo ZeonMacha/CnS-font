@@ -19,7 +19,17 @@ from cns.runtime.lineage import atomic_write_path
 CHECKPOINT_SCHEMA_VERSION = 2
 _TZ_CN = timezone(timedelta(hours=8))
 _STRUCTURAL_META_KEYS = frozenset(
-    {"arch", "in_channels", "use_radical_mask", "use_local_attn_32", "canvas_size", "d_model", "n_heads", "n_transformer_layers"}
+    {
+        "arch",
+        "in_channels",
+        "use_radical_mask",
+        "use_local_attn_32",
+        "use_skip_warp",
+        "canvas_size",
+        "d_model",
+        "n_heads",
+        "n_transformer_layers",
+    }
 )
 
 
@@ -49,6 +59,7 @@ class CheckpointMeta:
     in_channels: int = 4
     use_radical_mask: bool = False
     use_local_attn_32: bool = True
+    use_skip_warp: bool = False
     canvas_size: int = 256
     d_model: int = 768
     n_heads: int = 12
@@ -86,6 +97,7 @@ def infer_meta_from_state_dict(state: Dict[str, Any]) -> CheckpointMeta:
     """Transparently infer architecture metadata from a legacy bare `state_dict`."""
     is_v46 = any(k.startswith(("uncertainty_head.", "local_attn_32.")) for k in state.keys())
     has_local_attn = any(k.startswith("local_attn_32.") for k in state.keys())
+    has_skip_warp = any(k.startswith("coarse_flow_head.") for k in state.keys())
     stem_w = state.get("stem.0.net.0.weight")
     in_ch = int(stem_w.shape[1]) if stem_w is not None else 4
 
@@ -114,6 +126,7 @@ def infer_meta_from_state_dict(state: Dict[str, Any]) -> CheckpointMeta:
         in_channels=in_ch,
         use_radical_mask=(in_ch >= 5),
         use_local_attn_32=has_local_attn if is_v46 else False,
+        use_skip_warp=has_skip_warp if is_v46 else False,
         canvas_size=canvas_size,
         d_model=d_model,
         n_heads=n_heads,
@@ -169,6 +182,7 @@ def save_checkpoint(
             in_channels=int(getattr(model, "in_channels", 4)),
             use_radical_mask=bool(getattr(model, "use_radical_mask", False)),
             use_local_attn_32=bool(getattr(model, "use_local_attn_32", False)),
+            use_skip_warp=bool(getattr(model, "use_skip_warp", False)),
             canvas_size=int(getattr(model, "canvas_size", 256)),
             d_model=int(getattr(model, "d_model", 768)),
             n_heads=int(getattr(model, "n_heads", 12)),
@@ -248,6 +262,7 @@ def load_checkpoint(
             n_transformer_layers=meta.n_transformer_layers,
             max_shift_px=resolved.max_shift_px,
             use_local_attn_32=meta.use_local_attn_32,
+            use_skip_warp=meta.use_skip_warp,
         ).to(dev)
     elif meta.arch == "transformer_v45":
         model = build_model(

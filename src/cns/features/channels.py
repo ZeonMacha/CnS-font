@@ -72,28 +72,57 @@ def build_radical_mask_channel(
     ids_map: Dict[str, str],
     canvas_size: int = 256,
 ) -> np.ndarray:
-    """Build coarse 5th conditioning channel `[S, S]` in `[0, 1]` for target simplified radicals."""
+    """Build coarse 5th conditioning channel `[S, S]` in `[0, 1]` for target simplified & curved radicals."""
     mask = np.zeros((canvas_size, canvas_size), dtype=np.float32)
+    target_set = set(SIMPLIFIED_RADICAL_FAMILIES) | {"糸", "糹", "言", "金", "釒", "食", "飠", "子", "了"}
+
+    # Standalone high-curvature characters (e.g. 子, 了, 承)
+    if ch in ("子", "了", "承"):
+        mask[:] = 0.85
+        return mask
+
     seq = ids_map.get(ch, "")
     if not seq or len(seq) < 2:
         return mask
 
     op = seq[0]
-    comp = seq[1]
-    is_target = (comp in SIMPLIFIED_RADICAL_FAMILIES) or (
-        comp in ("糸", "糹", "言", "金", "釒", "食", "飠", "子")
-    )
-    if not is_target:
+    comps = seq[1:]
+    first_hit = comps[0] in target_set
+    # Curved 子/了 can sit in secondary/bottom/right/inner positions (e.g. 好=⿰女子, 字=⿱宀子, 存=⿸𠂇子, 孖=⿰子子)
+    curved_set = {"子", "了"}
+    rest_has_curved = any(c in curved_set for c in comps[1:])
+
+    if not first_hit and not rest_has_curved:
         return mask
 
+    coords = np.linspace(0.0, 1.0, canvas_size, dtype=np.float32)
     if op == "⿰":
-        x = np.linspace(0.0, 1.0, canvas_size, dtype=np.float32)
-        col = 1.0 / (1.0 + np.exp((x - 0.44) * 20.0))
-        mask[:] = col[None, :]
-    elif op == "⿱":
-        y = np.linspace(0.0, 1.0, canvas_size, dtype=np.float32)
-        row = 1.0 / (1.0 + np.exp((y - 0.44) * 20.0))
-        mask[:] = row[:, None]
+        if first_hit:
+            col = 1.0 / (1.0 + np.exp((coords - 0.44) * 20.0))
+            mask = np.maximum(mask, col[None, :])
+        if rest_has_curved:
+            col_r = 1.0 / (1.0 + np.exp((0.52 - coords) * 20.0))
+            mask = np.maximum(mask, col_r[None, :])
+    elif op in ("⿱", "⿳"):
+        if first_hit:
+            row = 1.0 / (1.0 + np.exp((coords - 0.44) * 20.0))
+            mask = np.maximum(mask, row[:, None])
+        if rest_has_curved:
+            row_b = 1.0 / (1.0 + np.exp((0.48 - coords) * 20.0))
+            mask = np.maximum(mask, row_b[:, None])
+    elif op == "⿸":
+        if first_hit:
+            yy, xx = np.meshgrid(
+                np.linspace(-1.0, 1.0, canvas_size, dtype=np.float32),
+                np.linspace(-1.0, 1.0, canvas_size, dtype=np.float32),
+                indexing="ij",
+            )
+            r = np.maximum(np.abs(xx), np.abs(yy))
+            mask = np.maximum(mask, np.clip((r - 0.55) / 0.25, 0.0, 1.0))
+        if rest_has_curved:
+            row_b = 1.0 / (1.0 + np.exp((0.35 - coords) * 16.0))
+            col_r = 1.0 / (1.0 + np.exp((0.35 - coords) * 16.0))
+            mask = np.maximum(mask, row_b[:, None] * col_r[None, :])
     elif op in ("⿵", "⿴", "⿺", "⿹"):
         yy, xx = np.meshgrid(
             np.linspace(-1.0, 1.0, canvas_size, dtype=np.float32),
