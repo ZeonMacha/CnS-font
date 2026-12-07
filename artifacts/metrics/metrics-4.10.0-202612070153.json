@@ -1,0 +1,74 @@
+{
+  "elapsed_sec": 419.4,
+  "tonggui_total": 8105,
+  "missing_targets": 4101,
+  "missing_packed": 3022,
+  "variant_targets": 1323,
+  "variants_packed": 669,
+  "blocked_to_review": 1733,
+  "gate_pass_rate": 0.6805,
+  "zero_mid_share": 0.0547,
+  "total_snapped_segs": 96554,
+  "total_line_segs": 118301,
+  "total_reverted_contours": 6898,
+  "total_dropped_speckles": 18,
+  "total_repaired_phantoms": 5,
+  "tier_breakdown_missing": {
+    "Tier3_GlobalSDF_v46": 3022
+  },
+  "tier_breakdown_variants": {
+    "Tier3_GlobalSDF_v46": 669
+  },
+  "keep_policy_12_tg": 8,
+  "keep_same_gid": 1453,
+  "keep_v1_v2_exempt": 349,
+  "keep_already_sc": 871,
+  "merged_tg_coverage_by_level": {
+    "1": 3249,
+    "2": 2540,
+    "3": 1237
+  },
+  "merged_tg_total_covered": 7026,
+  "model": "transformer_v46 in_ch=9 max_shift=54.0",
+  "checkpoint_warnings": [],
+  "invariants": {
+    "missing_disjoint_variants": true,
+    "missing_disjoint_base": true,
+    "variants_subset_base": true,
+    "hard_keep_12_point_exact": true
+  },
+  "lineage": {
+    "run_type": "build_tg8105",
+    "semver": "4.10.0-202612070153",
+    "git_commit": null,
+    "inputs": {
+      "skip_otf": {
+        "path": "FOT-SkipPro-B.OTF",
+        "sha256": "aa5bd43ba54ed9ff3ba53d51045836843b91a4deb3cf7728706f5ed4920b41c2",
+        "size_bytes": 9308740
+      },
+      "ckpt_path": {
+        "path": "checkpoints/v410_384_9ch_80ep.pt",
+        "sha256": "af1e31f0567857d59a5e77ec50615eddf92bc049886d65cac745ae8e2a19fdc4",
+        "size_bytes": 147350515
+      }
+    },
+    "outputs": {
+      "missing_otf": {
+        "path": "dist/CnS-SkipPro-B-4.10.0-202612070153-Missing.otf",
+        "sha256": "92df3328e3ef8ed65c8677e0abf629bf6ea73d0591fc851c5eb9d4fa57d68d93",
+        "size_bytes": 1449772
+      },
+      "variants_otf": {
+        "path": "dist/CnS-SkipPro-B-4.10.0-202612070153-SCVariants.otf",
+        "sha256": "ee49db8e4502d5677e41d65fc5e519ca1378e9bcd6ea5da199d23adccc0b4813",
+        "size_bytes": 330144
+      },
+      "full_otf": {
+        "path": "dist/CnS-SkipPro-B-4.10.0-202612070153-Full.otf",
+        "sha256": "325403116aa10534d3b96c85d3d496673be95c4a240107259c081136fd473fbc",
+        "size_bytes": 11048428
+      }
+    }
+  }
+}

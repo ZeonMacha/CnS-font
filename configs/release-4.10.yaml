@@ -1,0 +1,31 @@
+# CnS 4.10.0: 384px resolution + typed 5-channel structural strategy maps (9ch input) + skip-warp (80 ep from scratch)
+inherits: release-4.9.yaml
+
+canvas:
+  canvas_size: 384
+  trunc_px: 24.0
+
+model:
+  in_channels: 9
+  use_radical_mask: true
+  max_shift_px: 54.0
+  use_skip_warp: true
+  noto_weight: null
+
+train:
+  batch_size: 16
+  stage1_epochs: 0
+  stage2_epochs: 80
+  stage1_lr: 1.5e-4
+  stage2_lr: 1.5e-4
+  warmup_epochs: 5
+  flow_tv_weight: 0.025
+  flow_l2_weight: 0.0005
+  warp_align_weight: 0.25
+  extra_mix_ratio: 0.25
+  extra_loss_weight: 1.0
+
+build:
+  batch_size: 16
+  emit_full: true
+  version_prefix: "4.10.0"
