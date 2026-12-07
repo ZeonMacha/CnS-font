@@ -101,6 +101,7 @@ def test_vram(
     canvas_size: int = 256,
     batch_size: int = 16,
     use_radical_mask: bool = False,
+    in_channels: Optional[int] = None,
     use_local_attn_32: bool = True,
     use_skip_warp: bool = False,
     max_shift_px: float = 14.0,
@@ -110,7 +111,7 @@ def test_vram(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
-    in_ch = 5 if use_radical_mask else 4
+    in_ch = int(in_channels) if in_channels is not None else (5 if use_radical_mask else 4)
     trunc_px = 16.0 * (canvas_size / 256.0)
     model = GlobalGlyphTransformerV46(
         in_channels=in_ch,
@@ -234,6 +235,7 @@ def run_training(
     mc_dropout: float = 0.08,
     max_shift_px: float = 14.0,
     use_radical_mask: bool = False,
+    in_channels: Optional[int] = None,
     use_local_attn_32: bool = True,
     use_skip_warp: bool = False,
     gap_boost: float = 4.5,
@@ -264,10 +266,11 @@ def run_training(
     use_amp = device.type == "cuda"
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
 
-    in_ch = 5 if use_radical_mask else 4
+    in_ch = int(in_channels) if in_channels is not None else (5 if use_radical_mask else 4)
+    eff_use_rmask = use_radical_mask or (in_ch >= 5)
     model = GlobalGlyphTransformerV46(
         in_channels=in_ch,
-        use_radical_mask=use_radical_mask,
+        use_radical_mask=eff_use_rmask,
         canvas_size=canvas_size,
         d_model=d_model,
         n_heads=n_heads,
@@ -283,8 +286,15 @@ def run_training(
     if resume is not None:
         if not resume.exists():
             raise FileNotFoundError(f"Resume checkpoint not found: {resume}")
-        state, _, _ = extract_checkpoint_payload(resume, map_location=device)
-        model.load_state_dict(state)
+        state, r_meta, _ = extract_checkpoint_payload(resume, map_location=device)
+        if r_meta.in_channels != in_ch:
+            info = load_v45_weights_into_v46(model, resume, map_location=device)
+            print(
+                f"[Train] Hot-expanded stem channels {r_meta.in_channels} -> {in_ch} from {resume.name}: {info}",
+                flush=True,
+            )
+        else:
+            model.load_state_dict(state)
         resumed_from = str(resume)
     elif resume_v45 is not None:
         if not resume_v45.exists():
@@ -303,7 +313,8 @@ def run_training(
         batch_size=batch_size,
         num_workers=num_workers,
         val_target_size=val_target_size,
-        use_radical_mask=use_radical_mask,
+        use_radical_mask=eff_use_rmask,
+        in_channels=in_ch,
         radical_boost=radical_boost,
         extra_target_otf=extra_target_otf,
         extra_npz=extra_npz,
@@ -337,7 +348,7 @@ def run_training(
     ckpt_meta = CheckpointMeta(
         arch="transformer_v46",
         in_channels=in_ch,
-        use_radical_mask=use_radical_mask,
+        use_radical_mask=eff_use_rmask,
         use_local_attn_32=use_local_attn_32,
         use_skip_warp=use_skip_warp,
         canvas_size=canvas_size,
@@ -391,6 +402,12 @@ def run_training(
                 avg_m["val_extra_fog"] = vex["val_fog"]
             avg_m.update({"epoch": ep, "stage": 1, "lr": opt1.param_groups[0]["lr"], "sec": round(time.time() - t0, 1)})
             epoch_logs.append(avg_m)
+            print(
+                f"[S1 ep {ep}/{eff_s1_epochs}] loss={avg_m.get('loss', 0):.4f} "
+                f"val_l1={avg_m.get('val_sdf_l1', 0):.4f} val_iou={avg_m.get('val_iou', 0):.4f} "
+                f"ex_iou={avg_m.get('val_extra_iou', -1):.4f} lr={avg_m['lr']:.2e} ({avg_m['sec']}s)",
+                flush=True,
+            )
 
     for param in model.parameters():
         param.requires_grad = True
@@ -424,6 +441,12 @@ def run_training(
             avg_m["val_extra_fog"] = vex["val_fog"]
         avg_m.update({"epoch": ep, "stage": 2, "lr": opt2.param_groups[0]["lr"], "sec": round(time.time() - t0, 1)})
         epoch_logs.append(avg_m)
+        print(
+            f"[S2 ep {ep}/{stage2_epochs}] loss={avg_m.get('loss', 0):.4f} "
+            f"val_l1={avg_m.get('val_sdf_l1', 0):.4f} val_iou={avg_m.get('val_iou', 0):.4f} "
+            f"ex_iou={avg_m.get('val_extra_iou', -1):.4f} lr={avg_m['lr']:.2e} ({avg_m['sec']}s)",
+            flush=True,
+        )
 
         if save_every > 0 and ep % save_every == 0:
             tmp_ckpt = ckpt_out.with_suffix(f".s2_ep{ep}.pt")

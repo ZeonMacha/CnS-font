@@ -16,6 +16,7 @@ from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from tqdm import tqdm
 
 from cns.features.channels import (
+    build_conditioning_channels,
     build_deskinned_channels,
     build_radical_mask_channel,
     pack_input_tensor,
@@ -596,6 +597,7 @@ class DualGlyphDataset(Dataset):
         extra_loss_weight: float = 0.85,
         ids_map: Optional[Dict[str, str]] = None,
         use_radical_mask: bool = False,
+        in_channels: Optional[int] = None,
         canvas_size: int = 256,
         padding: float = 96.0,
         trunc_px: Optional[float] = None,
@@ -605,7 +607,8 @@ class DualGlyphDataset(Dataset):
         self.padding = float(padding)
         self.trunc_px = float(trunc_px) if trunc_px is not None else 16.0 * (canvas_size / 256.0)
         self.augment = augment
-        self.use_radical_mask = use_radical_mask
+        self.in_channels = int(in_channels) if in_channels is not None else (5 if use_radical_mask else 4)
+        self.use_radical_mask = use_radical_mask or (self.in_channels >= 5)
         self.ids_map = ids_map or {}
 
         self.primary_chars = list(primary_chars)
@@ -649,9 +652,15 @@ class DualGlyphDataset(Dataset):
             sw = float(self.extra_w[j])
             src_id = 1
 
-        if self.use_radical_mask:
-            rmask = torch.from_numpy(build_radical_mask_channel(ch, self.ids_map, self.canvas_size)).unsqueeze(0)
-            x = torch.cat([x, rmask], dim=0)
+        if self.in_channels >= 5:
+            cond = build_conditioning_channels(
+                ch, self.ids_map, self.canvas_size, in_channels=self.in_channels
+            )
+            if cond is not None:
+                cond_t = torch.from_numpy(cond)
+                if cond_t.ndim == 2:
+                    cond_t = cond_t.unsqueeze(0)
+                x = torch.cat([x, cond_t], dim=0)
 
         if not self.augment:
             return x, y, ch, sw, src_id
@@ -736,6 +745,7 @@ def create_dataloaders(
     num_workers: int = 4,
     val_target_size: int = 200,
     use_radical_mask: bool = False,
+    in_channels: Optional[int] = None,
     radical_boost: float = 3.0,
     extra_target_otf: Optional[Path] = None,
     extra_npz: Optional[Path] = None,
@@ -850,6 +860,7 @@ def create_dataloaders(
                     extra_loss_weight=1.0,
                     ids_map=ids_map,
                     use_radical_mask=use_radical_mask,
+                    in_channels=in_channels,
                     canvas_size=canvas_size,
                     augment=False,
                 )
@@ -872,6 +883,7 @@ def create_dataloaders(
         extra_loss_weight=extra_loss_weight,
         ids_map=ids_map,
         use_radical_mask=use_radical_mask,
+        in_channels=in_channels,
         canvas_size=canvas_size,
         trunc_px=trunc_px,
         augment=True,
@@ -882,6 +894,7 @@ def create_dataloaders(
         primary_val.targets_i8,
         ids_map=ids_map,
         use_radical_mask=use_radical_mask,
+        in_channels=in_channels,
         canvas_size=canvas_size,
         trunc_px=trunc_px,
         augment=False,

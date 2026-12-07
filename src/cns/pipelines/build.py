@@ -16,8 +16,8 @@ import numpy as np
 from tqdm import tqdm
 
 from cns.features.channels import (
+    build_conditioning_channels,
     build_deskinned_channels,
-    build_radical_mask_channel,
     pack_input_tensor,
 )
 from cns.fonts.extractors import SansLightExtractor, SkipProOutlineExtractor
@@ -46,18 +46,13 @@ def _init_cpu_worker() -> None:
 
 
 def _build_static_channels_worker(
-    args: Tuple[str, List[DrawCmd], int, float, float, bool, str],
-) -> Tuple[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
-    ch, cmds, canvas_size, padding, trunc_px, use_radical_mask, ids_seq = args
+    args: Tuple[str, List[DrawCmd], int, float, float],
+) -> Tuple[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ch, cmds, canvas_size, padding, trunc_px = args
     sl, dtu, c2, s2 = build_deskinned_channels(
         cmds, canvas_size=canvas_size, padding=padding, trunc_px=trunc_px
     )
-    rmask = (
-        build_radical_mask_channel(ch, {ch: ids_seq} if ids_seq else {}, canvas_size)
-        if use_radical_mask
-        else None
-    )
-    return ch, sl, dtu, c2, s2, rmask
+    return ch, sl, dtu, c2, s2
 
 
 def _vectorize_and_qa_worker(
@@ -247,18 +242,24 @@ class BatchSynthesizer:
         def _run_all(ex: Optional[ProcessPoolExecutor]) -> None:
             nonlocal remaining
             prep_tasks = [
-                (ch, ref_cmds_map[ch], p.canvas_size, p.padding, p.trunc_px, use_rmask, ids_map.get(ch, ""))
+                (ch, ref_cmds_map[ch], p.canvas_size, p.padding, p.trunc_px)
                 for ch in remaining
             ]
             if ex is not None:
                 chunk_sz = max(1, min(16, len(prep_tasks) // (workers * 2) or 1))
-                for ch, sl, dtu, c2, s2, rmask in ex.map(
+                for ch, sl, dtu, c2, s2 in ex.map(
                     _build_static_channels_worker, prep_tasks, chunksize=chunk_sz
                 ):
+                    rmask = build_conditioning_channels(
+                        ch, ids_map, p.canvas_size, in_channels=p.in_channels
+                    )
                     static_cache[ch] = (sl, dtu, c2, s2, rmask)
             else:
                 for t in prep_tasks:
-                    ch, sl, dtu, c2, s2, rmask = _build_static_channels_worker(t)
+                    ch, sl, dtu, c2, s2 = _build_static_channels_worker(t)
+                    rmask = build_conditioning_channels(
+                        ch, ids_map, p.canvas_size, in_channels=p.in_channels
+                    )
                     static_cache[ch] = (sl, dtu, c2, s2, rmask)
 
             for att_idx, (dw, r_u) in enumerate(self.retry_attempts):

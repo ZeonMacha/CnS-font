@@ -11,8 +11,8 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tupl
 import numpy as np
 
 from cns.features.channels import (
+    build_conditioning_channels,
     build_deskinned_channels,
-    build_radical_mask_channel,
     pack_input_tensor,
 )
 from cns.geometry.types import DrawCmd
@@ -110,10 +110,8 @@ class SDFPredictor:
             padding=self.padding,
             trunc_px=self.trunc_px,
         )
-        rmask = (
-            build_radical_mask_channel(ch, self.ids_map, self.canvas_size)
-            if self.in_channels >= 5
-            else None
+        rmask = build_conditioning_channels(
+            ch, self.ids_map, self.canvas_size, in_channels=self.in_channels
         )
         return BaseFeatures(
             char=ch,

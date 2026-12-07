@@ -362,10 +362,13 @@ def cmd_train(args: argparse.Namespace) -> int:
     batch_size = _pick(args.batch_size, cfg.train.batch_size)
     if args.use_radical_mask:
         use_radical_mask = True
+        in_channels = max(int(cfg.model.in_channels), 5)
     elif args.no_radical_mask:
         use_radical_mask = False
+        in_channels = 4
     else:
         use_radical_mask = bool(cfg.model.use_radical_mask)
+        in_channels = int(cfg.model.in_channels) if use_radical_mask else 4
 
     if args.no_local_attn_32:
         use_local_attn_32 = False
@@ -386,6 +389,7 @@ def cmd_train(args: argparse.Namespace) -> int:
             canvas_size=canvas_size,
             batch_size=batch_size,
             use_radical_mask=use_radical_mask,
+            in_channels=in_channels,
             use_local_attn_32=use_local_attn_32,
             use_skip_warp=use_skip_warp,
             max_shift_px=_pick(args.max_shift_px, cfg.model.max_shift_px),
@@ -427,6 +431,7 @@ def cmd_train(args: argparse.Namespace) -> int:
         mc_dropout=_pick(args.mc_dropout, cfg.model.mc_dropout),
         max_shift_px=_pick(args.max_shift_px, cfg.model.max_shift_px),
         use_radical_mask=use_radical_mask,
+        in_channels=in_channels,
         use_local_attn_32=use_local_attn_32,
         use_skip_warp=use_skip_warp,
         gap_boost=_pick(args.gap_boost, cfg.train.gap_boost),

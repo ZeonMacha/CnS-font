@@ -17,6 +17,31 @@ SIMPLIFIED_RADICAL_FAMILIES: Tuple[str, ...] = (
     "纟", "讠", "钅", "饣", "车", "贝", "见", "马", "鸟", "鱼", "门", "页", "风", "韦",
 )
 
+# Extended simplified radicals + CN/JP divergent stroke components for multi-channel strategy maps
+SIMPLIFIED_RADICAL_EXTENDED: frozenset[str] = frozenset(SIMPLIFIED_RADICAL_FAMILIES) | frozenset(
+    "长齿齐龙麦卤黾糸糹言金釒食飠"
+)
+CN_JP_DIVERGENT_COMPONENTS: frozenset[str] = frozenset(
+    "令骨直真每录艹兑者步具反及化"
+)
+
+# Verified bow-arc hook seeds in FOT-SkipPro-B.OTF (strictly excluding straight-hook 予/矛/亟/函)
+BOW_ARC_SEEDS: frozenset[str] = frozenset("了子孑孓承丞氶")
+BOW_ARC_EXCLUDE: frozenset[str] = frozenset("予矛亟極函凾涵焏")
+
+# Straight vertical-hook control group (visually similar to 了 in Noto Sans, straight in SkipPro-B)
+STRAIGHT_HOOK_SEEDS: frozenset[str] = frozenset("予矛亟極函凾涵丁可于寸才手乎")
+
+# High-productivity simplified phonetic / structural components often zero-shot in SkipPro-B
+SIMPLIFIED_PHONETIC_FAMILIES: frozenset[str] = frozenset(
+    "东专义又圣𢀖发单乔仑仓尧夹卢罗肃农华毕师当兰区冈寿执头云尔几开关兴罢宾产"
+)
+
+# Enclosure / semi-enclosure outer frame components requiring spatial interior separation
+ENCLOSURE_FRAME_COMPONENTS: frozenset[str] = frozenset(
+    "辶廴疒广厂尸户门风冈囗匚冂"
+)
+
 # Traditional donor counterparts in SkipPro used for stratified validation grouping
 VAL_RADICAL_GROUPS: Tuple[str, ...] = (
     "糸", "糹", "纟", "言", "讠", "金", "钅", "食", "飠", "饣", "木", "氵", "扌", "口", "子",
@@ -83,6 +108,50 @@ def top_split(seq: str) -> Tuple[Optional[str], List[str]]:
     if i != len(seq):
         return None, [seq]
     return idc, comps
+
+
+def subtree_has_component(
+    expr: str,
+    target_set: frozenset[str] | set[str],
+    ids_map: Dict[str, str],
+    *,
+    exclude_set: Optional[frozenset[str] | set[str]] = None,
+    max_depth: int = 5,
+) -> bool:
+    """Recursively test whether an IDS sub-expression contains any character in `target_set`."""
+    excl = exclude_set or frozenset()
+    visited: set[str] = set()
+
+    def _walk(node: str, depth: int) -> bool:
+        if not node or depth > max_depth:
+            return False
+        if len(node) == 1:
+            if node in excl:
+                return False
+            if node in target_set:
+                return True
+            if node in visited or not is_valid_cjk_char(node):
+                return False
+            visited.add(node)
+            sub = ids_map.get(node, "")
+            if sub and sub != node:
+                return _walk(sub, depth + 1)
+            return False
+        for c in node:
+            if c in IDC_CHARS:
+                continue
+            if c in excl:
+                continue
+            if c in target_set:
+                return True
+            if is_valid_cjk_char(c) and c not in visited:
+                visited.add(c)
+                sub = ids_map.get(c, "")
+                if sub and sub != c and _walk(sub, depth + 1):
+                    return True
+        return False
+
+    return _walk(expr, 0)
 
 
 def seq_has_invalid_entity(seq: str) -> bool:
