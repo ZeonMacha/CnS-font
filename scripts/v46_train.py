@@ -119,8 +119,12 @@ def test_vram(
     batch_size: int = 16,
     use_radical_mask: bool = False,
     use_local_attn_32: bool = True,
+    max_shift_px: float = 14.0,
 ) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_amp = device.type == "cuda"
+    amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+    trunc_px = 16.0 * (canvas_size / 256.0)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     in_ch = 5 if use_radical_mask else 4
@@ -128,13 +132,14 @@ def test_vram(
         in_channels=in_ch,
         use_radical_mask=use_radical_mask,
         canvas_size=canvas_size,
+        max_shift_px=max_shift_px,
         use_local_attn_32=use_local_attn_32,
     ).to(device)
-    criterion = GlobalGlyphLossV46().to(device)
+    criterion = GlobalGlyphLossV46(trunc_px=trunc_px).to(device)
     gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
     print(
         f"[v46-VRAM] Model: {model.count_parameters():,} params ({model.count_parameters()/1e6:.2f}M) | "
-        f"in_ch={in_ch} local_attn_32={use_local_attn_32} | Device: {gpu_name}"
+        f"S={canvas_size} trunc_px={trunc_px:.1f} in_ch={in_ch} local_attn_32={use_local_attn_32} | Device: {gpu_name}"
     )
 
     x = torch.randn(batch_size, in_ch, canvas_size, canvas_size, device=device)
@@ -146,16 +151,29 @@ def test_vram(
         enc = name.startswith(("stem.", "down1.", "down2.", "down3."))
         param.requires_grad = not enc
     model.train()
-    pred, flow, logvar = model(x, return_uncertainty=True)
-    loss, m = criterion(pred, y, flow, pred_logvar=logvar, sample_weight=sw)
+    with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+        pred, flow, logvar = model(x, return_uncertainty=True)
+        loss, m = criterion(pred, y, flow, pred_logvar=logvar, sample_weight=sw)
     loss.backward()
     t_grad_norm = sum(
         float(p.grad.detach().norm()) for n, p in model.named_parameters()
         if ("transformer" in n or "local_attn_32" in n) and p.grad is not None
     )
+    # Also test Stage 2 (unfreeze all + AdamW step) peak VRAM
+    for param in model.parameters():
+        param.requires_grad = True
+    opt = torch.optim.AdamW(model.parameters(), lr=5e-5)
+    opt.zero_grad(set_to_none=True)
+    with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+        pred2, flow2, logvar2 = model(x, return_uncertainty=True)
+        loss2, _ = criterion(pred2, y, flow2, pred_logvar=logvar2, sample_weight=sw)
+    loss2.backward()
+    opt.step()
+    if device.type == "cuda":
+        torch.cuda.synchronize()
     peak_mb = torch.cuda.max_memory_allocated(device) / (1024 * 1024) if device.type == "cuda" else 0.0
     print(
-        f"[v46-VRAM] batch={batch_size} peak={peak_mb:.0f} MB | "
+        f"[v46-VRAM] S={canvas_size} batch={batch_size} (AMP={amp_dtype}) Stage2+AdamW peak={peak_mb:.0f} MB | "
         f"Stage1 attn grad_norm={t_grad_norm:.4f} | fog_loss={m['fog_loss']:.4f} | uncert_nll={m['uncert_nll']:.4f}"
     )
     assert t_grad_norm > 0.0, "Stage 1 zero-gradient deadlock detected!"
@@ -172,6 +190,7 @@ def _run_epoch(
     use_amp: bool,
     amp_dtype: torch.dtype,
     grad_clip: float,
+    grad_accum: int = 1,
     log_every: int = 0,
 ) -> Dict[str, float]:
     model.train()
@@ -179,6 +198,8 @@ def _run_epoch(
     steps = len(train_loader)
     n_extra_draws = 0
     n_total_draws = 0
+    grad_accum = max(1, int(grad_accum))
+    optimizer.zero_grad(set_to_none=True)
     for step, (x, y, _, sw, src_id) in enumerate(train_loader, start=1):
         x = x.to(device, non_blocking=True)
         y = y.to(device, non_blocking=True)
@@ -186,14 +207,15 @@ def _run_epoch(
         n_extra_draws += int((torch.as_tensor(src_id) == 1).sum())
         n_total_draws += x.size(0)
 
-        optimizer.zero_grad(set_to_none=True)
         with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
             pred, flow, logvar = model(x, return_uncertainty=True)
             loss, m = criterion(pred, y, flow, pred_logvar=logvar, sample_weight=sw_t)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(trainable_params, grad_clip)
-        optimizer.step()
-        scheduler.step()
+        (loss / grad_accum).backward()
+        if (step % grad_accum == 0) or (step == steps):
+            torch.nn.utils.clip_grad_norm_(trainable_params, grad_clip)
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            scheduler.step()
         for k, v in m.items():
             acc[k] = acc.get(k, 0.0) + float(v)
         if log_every > 0 and (step % log_every == 0 or step == steps):
@@ -285,11 +307,15 @@ def train(args: argparse.Namespace) -> None:
         flush=True,
     )
 
+    trunc_px = 16.0 * (args.canvas_size / 256.0)
+    grad_accum = max(1, int(args.grad_accum))
+    opt_steps_per_epoch = max(1, steps_per_epoch // grad_accum)
     criterion = GlobalGlyphLossV46(
         gap_boost=args.gap_boost,
         border_weight=args.border_weight,
         fog_weight=args.fog_weight,
         uncert_weight=args.uncert_weight,
+        trunc_px=trunc_px,
     ).to(device)
 
     epoch_logs: List[dict] = []
@@ -307,8 +333,8 @@ def train(args: argparse.Namespace) -> None:
                 trainable_s1.append(param)
 
         opt1 = torch.optim.AdamW(trainable_s1, lr=args.stage1_lr, weight_decay=args.weight_decay)
-        warmup_s1 = max(1, min(args.warmup_epochs, stage1_epochs)) * steps_per_epoch
-        total_s1 = stage1_epochs * steps_per_epoch
+        warmup_s1 = max(1, min(args.warmup_epochs, stage1_epochs)) * opt_steps_per_epoch
+        total_s1 = stage1_epochs * opt_steps_per_epoch
 
         def lr_s1(step: int) -> float:
             if step < warmup_s1:
@@ -322,12 +348,12 @@ def train(args: argparse.Namespace) -> None:
             t0 = time.time()
             avg_m = _run_epoch(
                 model, train_loader, criterion, opt1, sched1, trainable_s1,
-                device, use_amp, amp_dtype, args.grad_clip, log_every=args.log_every,
+                device, use_amp, amp_dtype, args.grad_clip, grad_accum=grad_accum, log_every=args.log_every,
             )
-            val_m = evaluate_holdout_v46(model, val_loader, ids_map, device, use_amp, amp_dtype)
+            val_m = evaluate_holdout_v46(model, val_loader, ids_map, device, use_amp, amp_dtype, trunc_px=trunc_px)
             avg_m.update(val_m)
             if val_extra_loader is not None:
-                vex = evaluate_holdout_v46(model, val_extra_loader, ids_map, device, use_amp, amp_dtype)
+                vex = evaluate_holdout_v46(model, val_extra_loader, ids_map, device, use_amp, amp_dtype, trunc_px=trunc_px)
                 avg_m["val_extra_l1"] = vex["val_sdf_l1"]
                 avg_m["val_extra_iou"] = vex["val_iou"]
                 avg_m["val_extra_fog"] = vex["val_fog"]
@@ -351,8 +377,8 @@ def train(args: argparse.Namespace) -> None:
     all_params = list(model.parameters())
 
     opt2 = torch.optim.AdamW(all_params, lr=args.stage2_lr, weight_decay=args.weight_decay)
-    warmup_s2 = max(1, args.stage2_epochs // 7) * steps_per_epoch
-    total_s2 = max(1, args.stage2_epochs * steps_per_epoch)
+    warmup_s2 = max(1, args.stage2_epochs // 7) * opt_steps_per_epoch
+    total_s2 = max(1, args.stage2_epochs * opt_steps_per_epoch)
 
     def lr_s2(step: int) -> float:
         if step < warmup_s2:
@@ -366,12 +392,12 @@ def train(args: argparse.Namespace) -> None:
         t0 = time.time()
         avg_m = _run_epoch(
             model, train_loader, criterion, opt2, sched2, all_params,
-            device, use_amp, amp_dtype, args.grad_clip, log_every=args.log_every,
+            device, use_amp, amp_dtype, args.grad_clip, grad_accum=grad_accum, log_every=args.log_every,
         )
-        val_m = evaluate_holdout_v46(model, val_loader, ids_map, device, use_amp, amp_dtype)
+        val_m = evaluate_holdout_v46(model, val_loader, ids_map, device, use_amp, amp_dtype, trunc_px=trunc_px)
         avg_m.update(val_m)
         if val_extra_loader is not None:
-            vex = evaluate_holdout_v46(model, val_extra_loader, ids_map, device, use_amp, amp_dtype)
+            vex = evaluate_holdout_v46(model, val_extra_loader, ids_map, device, use_amp, amp_dtype, trunc_px=trunc_px)
             avg_m["val_extra_l1"] = vex["val_sdf_l1"]
             avg_m["val_extra_iou"] = vex["val_iou"]
             avg_m["val_extra_fog"] = vex["val_fog"]
@@ -449,6 +475,7 @@ def main() -> None:
     # Model & loss
     parser.add_argument("--canvas_size", type=int, default=256)
     parser.add_argument("--batch_size", type=int, default=16)
+    parser.add_argument("--grad_accum", type=int, default=1)
     parser.add_argument("--d_model", type=int, default=768)
     parser.add_argument("--n_transformer_layers", type=int, default=4)
     parser.add_argument("--n_heads", type=int, default=12)
@@ -489,6 +516,7 @@ def main() -> None:
             batch_size=args.batch_size,
             use_radical_mask=args.use_radical_mask,
             use_local_attn_32=not args.no_local_attn_32,
+            max_shift_px=args.max_shift_px,
         )
         return
     if not str(args.noto_sans) or not args.noto_sans.exists():

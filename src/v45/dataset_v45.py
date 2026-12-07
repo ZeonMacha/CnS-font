@@ -147,7 +147,7 @@ class FullGlyphDatasetV45(Dataset):
         inputs_i8 = np.empty((n, 4, self.canvas_size, self.canvas_size), dtype=np.int8)
         targets_i8 = np.empty((n, 1, self.canvas_size, self.canvas_size), dtype=np.int8)
 
-        trunc_px = 16.0
+        trunc_px = 16.0 * (self.canvas_size / 256.0)
         tls = threading.local()
 
         def _worker(item: Tuple[int, str]) -> Tuple[int, np.ndarray, np.ndarray]:
@@ -236,7 +236,7 @@ class FullGlyphDatasetV45(Dataset):
 
         # 2. Exact additive uniform half-width jitter on ch1
         upem_per_px = (1000.0 + 2.0 * 96.0) / float(self.canvas_size)
-        trunc_u = 16.0 * upem_per_px
+        trunc_u = (16.0 * (self.canvas_size / 256.0)) * upem_per_px
         r_u_new = float(np.random.uniform(32.0, 48.0))
         x[1] = torch.clamp(x[1] + (r_u_new - 40.0) / trunc_u, -1.0, 1.0)
 
